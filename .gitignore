@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+results/
+runs/
+*.ckpt
+.venv/
+tests/.leaps_home/
