@@ -6,7 +6,9 @@
 합체 방식 (코어를 고치지 않고 유전자 구간을 이어 붙인다)
     유전자 = 실험 4 뇌 가중치(brain_w) + 실험 1 식 가소성 마스크(brain_plastic) + 학습률(brain_lr).
     ``Language.plastic = True`` 훅이 구간을 붙이고, 틱마다 보상 조절 헤비안(Δw = η·r·x·y)으로 배운다.
-    보상 = 포식자를 피함(피난처에 있어 공격을 막음) +, 다침·죽음 − (``compute_reward``).
+    보상 = 포식자를 피함(피난처에 있어 공격을 막음) +, 다침·죽음 − (``compute_reward``)
+         + 포식자 시야 안에서 가장 가까운 포식자의 피난처 위에 있음 + / 드러나 있음 −.
+    (공격 순간에만 보상을 주면 너무 드물어 '경보를 듣고 → 맞는 피난처로' 를 배울 수 없다.)
     배운 가중치는 자식에게 물려주지 않는다(라마르크 아님) — 자식은 유전자의 타고난 가중치로 태어난다.
 
 새 포식자 출현 (조작 변수: '새 포식자 출현 주기')
@@ -53,6 +55,10 @@ class LearningLanguage(Language):
         Param("lr_init", "처음 학습률", 0.05, 0.0, 1.0, 0.01, live=False, group="학습"),
         Param("lr_max", "학습률 상한", 0.5, 0.01, 2.0, 0.01, live=False, group="학습"),
         Param("learn_cost", "학습 비용 (학습률 × 가소성 비율당, 틱당)", 0.1, 0.0, 2.0, 0.01, group="학습"),
+        Param("reward_safe", "보상: 포식자 근처에서 맞는 피난처에 있음", 0.3, 0.0, 5.0, 0.05, group="학습",
+              help="포식자 시야 안에 있을 때 가장 가까운 포식자의 피난처 위면 + (경보를 듣고 숨는 것을 배울 수 있게)"),
+        Param("reward_exposed", "보상: 포식자 근처에서 드러나 있음 (벌)", 0.1, 0.0, 5.0, 0.05, group="학습",
+              help="포식자 시야 안에 있는데 그 포식자의 피난처 위가 아니면 −"),
         Param("novel_period", "새 포식자 출현 주기 (스텝, 0 = 안 나타남)", 2000, 0, 100000, 100, group="새 포식자"),
         Param("novel_frac", "새 포식자 출현 비율", 0.34, 0.0, 1.0, 0.01, group="새 포식자",
               help="포식자가 나타날 때 새 포식자 종일 확률 (나머지는 하늘·땅이 하늘:땅 비율로 나눔)"),
@@ -172,24 +178,38 @@ class LearningLanguage(Language):
 
     def compute_reward(self, info: dict[str, Any]) -> np.ndarray:
         r = super().compute_reward(info)
-        self._count_by_type(info)
+        near_t, idx = self._nearest_types(info)
+        self._count_by_type(info, near_t, idx)
+        c = self.config
+        if len(idx) and (float(c["reward_safe"]) > 0 or float(c["reward_exposed"]) > 0):
+            ex = info["exposed"][idx]
+            ok = ex & (near_t >= 0)
+            if ok.any():
+                ii, tt = idx[ok], near_t[ok]
+                hidden = self._refuge_stack()[tt, self.py[ii], self.px[ii]]
+                r[ii] += np.where(hidden, float(c["reward_safe"]), -float(c["reward_exposed"])).astype(np.float32)
         return r
 
-    def _count_by_type(self, info: dict[str, Any]) -> None:
+    def _nearest_types(self, info: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
+        """노출되거나 죽은 개체 번호와, 그 개체에게 가장 가까운 포식자의 종류 칸 (-1 = 없음)."""
+        n = len(self.px)
+        empty = np.zeros(0, dtype=np.int64)
+        if n == 0 or "exposed" not in info or not len(self.pred):
+            return empty, empty
+        idx = np.nonzero(info["exposed"] | info["killed"])[0]
+        if not len(idx):
+            return empty, empty
+        j, _, _, _ = self.grid.nearest(self.px[idx], self.py[idx], self.pred[:, 0], self.pred[:, 1])
+        t = np.where(j >= 0, self.pred[np.maximum(j, 0), 2], -1)
+        return t.astype(np.int64), idx
+
+    def _count_by_type(self, info: dict[str, Any], near_t: np.ndarray, idx: np.ndarray) -> None:
         """노출·죽음을 가장 가까운 포식자가 원래 종인지 새 종인지로 나눠 센다 (감쇠 누적)."""
         self.expo_type *= self.surv_decay
         self.kill_type *= self.surv_decay
-        n = len(self.px)
-        if n == 0 or "exposed" not in info or not len(self.pred):
-            return
-        hit = info["exposed"] | info["killed"]
-        idx = np.nonzero(hit)[0]
         if not len(idx):
             return
-        j, _, _, _ = self.grid.nearest(self.px[idx], self.py[idx], self.pred[:, 0], self.pred[:, 1])
-        ok = j >= 0
-        novel = np.zeros(len(idx), dtype=bool)
-        novel[ok] = self.pred[j[ok], 2] == NOVEL_SLOT
+        novel = near_t == NOVEL_SLOT
         ex = info["exposed"][idx]
         kl = info["killed"][idx]
         self.expo_type += [float((ex & ~novel).sum()), float((ex & novel).sum())]
