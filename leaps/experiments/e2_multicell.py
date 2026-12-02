@@ -234,7 +234,10 @@ class Multicell(Experiment):
     presets = {
         # 기본: 포식 압력 (가장 눈에 잘 보이는 압력)
         "default": {"predation": True},
-        "quick": {"_base": "default", "size": 64, "n_init": 200},
+        # 빠른 보기: 세계 넓이가 1/4 이라 포식자 80마리를 그대로 두면 밀도가 4배여서 몇십 스텝 안에 전멸한다.
+        # 같은 밀도(20)로 맞춰도 개체군이 작아 우연한 전멸이 생기므로(1000스텝, 시드 30개 중 2개) 조금 낮춘 18
+        # (시드 30개 모두 생존, 대부분 군체가 생김).
+        "quick": {"_base": "default", "size": 64, "n_init": 200, "n_predators": 18},
         "test": {"size": 40, "n_init": 200, "init_attach": 0.6, "init_germ_bias": 2.0, "init_noise": 0.1,
                  "init_energy": 1.0, "predation": True, "settling": True, "public_goods": True, "n_predators": 2,
                  "settle_period": 120, "settle_survive": 0.5, "pg_cost": 0.01,
@@ -244,7 +247,9 @@ class Multicell(Experiment):
         "predation": {"predation": True, "settling": False, "public_goods": False},
         "settling": {"predation": False, "settling": True, "public_goods": False},
         "public_goods": {"predation": False, "settling": False, "public_goods": True},
-        "all": {"predation": True, "settling": True, "public_goods": True},
+        # 압력 3개를 모두 켜면 공공재 비용·침강 손실 위에 기본 포식자 80마리가 겹쳐 초기 단세포가 몇백 스텝 안에
+        # 전멸하기 쉽다(시드 0·2 가 220스텝 무렵). 포식자 수를 줄여 세 압력이 함께 작용하는 걸 볼 수 있게 한다.
+        "all": {"predation": True, "settling": True, "public_goods": True, "n_predators": 30},
     }
 
     panels = [
@@ -922,11 +927,11 @@ class Multicell(Experiment):
         e_d = share[kd]
         self.k_E = self.k_E - d_k * share
         n0 = N
-        # 붙은 딸세포: 같은 덩어리, 상대 좌표 = 부모 좌표 + 부모→딸 변위
+        # 붙은 딸세포: 같은 덩어리, 상대 좌표 = 목표 칸에 맞닿은 같은 덩어리 세포 좌표 + 한 칸
         pa = p[att]
-        dx, dy = g.delta(cx[pa], cy[pa], tx[att], ty[att])
+        oxa, oya = self._attached_offsets(pa, tx[att], ty[att], cx, cy)
         na = len(pa)
-        self._append_cells(pa, {"c_ox": self.c_ox[pa] + dx, "c_oy": self.c_oy[pa] + dy, "c_G": Gnew[att],
+        self._append_cells(pa, {"c_ox": oxa, "c_oy": oya, "c_G": Gnew[att],
                                 "c_type": GERM, "c_u": self.rng.random(na), "c_age": 0,
                                 "c_life": self._lifespans(na)})
         # 떨어진 딸세포: 새 덩어리(새 개체) — 계통 기록
@@ -945,6 +950,39 @@ class Multicell(Experiment):
         self.on_cells_born(np.concatenate([pa, pd]), new_cells,
                            np.concatenate([np.ones(na, dtype=bool), np.zeros(nd, dtype=bool)]))
         return p
+
+    def _attached_offsets(self, parents: np.ndarray, tx: np.ndarray, ty: np.ndarray,
+                          cx: np.ndarray, cy: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """붙는 딸세포의 상대 좌표 (ox [m], oy [m]). cx/cy 는 분열 전 세포 절대 위치.
+
+        목표 칸 (tx, ty) 의 4-이웃 중 같은 덩어리 세포 하나(부모가 이웃이면 부모, 아니면 DIRS4 순서로 첫 이웃)를
+        기준으로 정확히 한 칸 옮긴 좌표다. 둘레 대체 경로는 부모에게서 먼 칸을 고를 수 있는데, 부모에서 토러스
+        최단 변위로 재면 덩어리(또는 합체 A 설계도)가 세계 폭의 절반을 넘을 때 반대쪽으로 감겨 좌표가 ±W 어긋난다.
+        맞닿은 세포에서 한 칸만 재면 감김이 없다. 그런 이웃이 없으면(훅이 계약을 어김) 부모 기준 최단 변위로 둔다.
+        난수를 쓰지 않는다."""
+        g = self.grid
+        W, H = g.w, g.h
+        parents = np.asarray(parents, dtype=np.int64)
+        tx = np.asarray(tx, dtype=np.int64)
+        ty = np.asarray(ty, dtype=np.int64)
+        m = len(parents)
+        if m == 0:
+            return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
+        cidx = np.full(H * W, -1, dtype=np.int64)                     # 칸 → 세포 번호
+        cidx[cy * W + cx] = np.arange(len(cx))
+        # 이웃 j = 목표 - d  →  목표 = j + d
+        j = cidx[np.mod(ty[:, None] - DIRS4[None, :, 1], H) * W + np.mod(tx[:, None] - DIRS4[None, :, 0], W)]
+        pk = self.c_clump[parents]
+        same = (j >= 0) & (self.c_clump[np.maximum(j, 0)] == pk[:, None])
+        is_par = j == parents[:, None]
+        col = np.where(is_par.any(axis=1), np.argmax(is_par, axis=1), np.argmax(same, axis=1))
+        has = same.any(axis=1)
+        rows = np.arange(m)
+        anchor = np.where(has, j[rows, col], parents)
+        dx0, dy0 = g.delta(cx[parents], cy[parents], tx, ty)
+        dx = np.where(has, DIRS4[col, 0], dx0)
+        dy = np.where(has, DIRS4[col, 1], dy0)
+        return self.c_ox[anchor] + dx, self.c_oy[anchor] + dy
 
     # ------------------------------------------------------------------ 쪼개짐
     def _fragment(self) -> np.ndarray:

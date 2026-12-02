@@ -98,8 +98,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.selected_track = False
         self.selected_pos: tuple[int, int] | None = None
         self._seek_pending: int | None = None
-        self._seek_sent: int | None = None
+        self._seek_sent: int | None = None   # 한 번의 끌기 안에서 같은 스텝을 거듭 보내지 않기 위한 기준
         self._transport_seq = 0
+        self._branches_gate = 0              # 이 순번의 명령이 처리되기 전에는 분기 목록을 비워 둔다
         self._last_line = 0.0
         self._last_status = 0.0
         self._loading: str | None = exp_id
@@ -236,6 +237,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tl_now.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.timeline = Timeline()
         self.timeline.seek_requested.connect(self.request_seek)
+        self.timeline.seek_finished.connect(self._on_seek_finished)
         self.timeline.event_clicked.connect(self.goto_event_step)
         self.tl_head = QtWidgets.QLabel("0")
         self.tl_head.setMinimumWidth(70)
@@ -377,6 +379,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._on_registry(n["items"])
         elif t == "restarted":
             self.model.reset_run()
+            self._drop_seek()
             self._clear_run_views()
             self._select_preset_in_combo(n.get("preset"))
             self.status_msg(f"재시작했습니다 (시드 {n.get('seed')})")
@@ -407,6 +410,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._hello = True
         self._loading = None
         self.model.reset_all()
+        self._drop_seek()
+        self._branches_gate = 0  # 새 Runner: 이 프레임의 상태부터는 새 실행의 분기 목록이다
         self.model.info = info
         self.model.exp_id = info["id"]
         self.model.preset = n.get("preset")
@@ -440,6 +445,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.timeline.sync(self.model, self.kind_labels)
         self.timeline.set_range(0)
         self.timeline.set_value(0)
+        self.branches.set_branches([], 0)
         self.params.clear_pending()
 
     def _on_registry(self, items: dict) -> None:
@@ -491,7 +497,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.panels.update_from(m, lines=False, others=True)
             m.panels_dirty = False
         if m.status_dirty:
-            self.branches.set_branches(m.status.get("branches", []), m.branch)
+            self._show_branches()
             self.branches.set_memory(m.status.get("memory", 0), m.status.get("memory_limit", 0))
             m.status_dirty = False
         if m.selection_dirty:
@@ -517,10 +523,22 @@ class MainWindow(QtWidgets.QMainWindow):
         self.sb_backend.setText(f"연산: {st.get('backend') or '–'}")
         self.tl_now.setText(f"{m.step:,}")
         self.tl_head.setText(f"{m.head:,}")
-        self.branches.set_branches(st.get("branches", []), m.branch)
+        self._show_branches()
         if m.image is not None:
             gl = " · OpenGL" if self.world.gl else ""
             self.sb_world.setText(f"세계 {m.image.shape[1]}×{m.image.shape[0]}{gl}")
+
+    def _show_branches(self) -> None:
+        m = self.model
+        if m.ack < self._branches_gate:
+            return  # 재시작·실험 전환이 아직 처리 안 됨: 모델의 상태는 옛 실행의 것이다
+        self.branches.set_branches(m.status.get("branches", []), m.branch)
+
+    def _forget_branches(self, seq: int) -> None:
+        """옛 실행의 분기 목록을 바로 비운다 (사라질 분기를 누르지 못하게). 순번 seq 의 명령이 처리된
+        프레임이 와야 다시 채운다."""
+        self._branches_gate = int(seq)
+        self.branches.set_branches([], 0)
 
     def _sync_transport(self) -> None:
         m = self.model
@@ -581,8 +599,16 @@ class MainWindow(QtWidgets.QMainWindow):
         self._hello = False
         self._loading = exp
         self.model.reset_all()
+        self._reset_worker_views()
         self.status_msg("워커를 다시 띄우는 중…", 0)
         self.client.restart_worker(exp, preset, self.seed_spin.value(), overrides, autoplay=False)
+
+    def _reset_worker_views(self) -> None:
+        """새 워커를 띄우기 전: 옛 워커 기준의 순번·되감기 기준·분기 목록을 잊는다.
+        새 워커는 멈춘(또는 autoplay) 1배속으로 시작하고, 그 ack 는 지금까지 쓴 순번에서 이어진다."""
+        self._transport_seq = 0
+        self._drop_seek()
+        self._forget_branches(self.client.last_seq)
 
     # ================================================================== 재생 조작
     def toggle_play(self) -> None:
@@ -592,6 +618,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.play()
 
     def play(self) -> None:
+        self._end_seek()
         self._transport_seq = self.client.send("play")
         self.model.mode = "play"
 
@@ -600,6 +627,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.model.mode = "pause"
 
     def step_once(self) -> None:
+        self._end_seek()
         self._transport_seq = self.client.send("step", n=1)
         self.model.mode = "pause"
 
@@ -608,6 +636,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.model.speed = int(mult)
 
     def fast_forward(self) -> None:
+        self._end_seek()
         self._transport_seq = self.client.send("ff")
         self.model.mode = "ff"
         self.status_msg("다음 알림 사건까지 빨리 감는 중… (일시정지로 멈춤)", 0)
@@ -624,10 +653,31 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _flush_seek(self) -> None:
         s = self._seek_pending
+        self._seek_pending = None  # 보낸(또는 같아서 건너뛴) 요청은 솎기 타이머가 다시 보내지 않는다
         if s is None or s == self._seek_sent:
             return
         self._seek_sent = s
         self.client.send("seek", step=int(s))
+
+    def _on_seek_finished(self, step: int) -> None:
+        """타임라인을 놓음: 마지막 위치를 보내고 끌기를 끝낸다."""
+        self._seek_pending = int(step)
+        self._end_seek()
+
+    def _end_seek(self) -> None:
+        """한 번의 끌기를 끝낸다: 남은 요청을 보내고 중복 제거 기준을 잊는다.
+        (같은 스텝으로 다시 끌어도 — 재생·한 스텝 등으로 워커가 그 사이 움직였을 수 있으므로 — 다시 보낸다.)"""
+        self._flush_seek()
+        self._seek_timer.stop()
+        self._seek_sent = None
+
+    def _drop_seek(self) -> None:
+        """재시작·실험 전환·재기동: 옛 실행 기준의 되감기 요청은 버린다."""
+        self._seek_pending = None
+        self._seek_sent = None
+        timer = getattr(self, "_seek_timer", None)
+        if timer is not None:
+            timer.stop()
 
     def goto_event_step(self, step: int) -> None:
         """사건 표시·알림·사건 기록을 누르면 그 시점으로 간다."""
@@ -679,7 +729,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self.respawn()
             return
         ov = dict(self.params.pending)
+        self._drop_seek()
         seq = self.client.send("restart", overrides=ov, seed=self.seed_spin.value())
+        self._forget_branches(seq)
         self._mark_all_inflight(seq)
         self.params.clear_pending()
 
@@ -722,6 +774,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def apply_preset(self, name: str, user: bool = False) -> None:
         """프리셋으로 재시작한다. 내 프리셋은 기본값 위에 저장된 조정값을 덮어쓴다."""
+        self._drop_seek()
         if user:
             params = dict(self.user_presets.get(name, {}))
             known = set(self.params.controls)
@@ -729,6 +782,7 @@ class MainWindow(QtWidgets.QMainWindow):
             seq = self.client.send("preset", name="", overrides=ov, seed=self.seed_spin.value())
         else:
             seq = self.client.send("preset", name=name, seed=self.seed_spin.value())
+        self._forget_branches(seq)
         self._mark_all_inflight(seq)
         self.params.clear_pending()
         self._select_preset_in_combo(name, user=user)
@@ -770,11 +824,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self._loading = exp_id
         self.status_msg(f"'{exp_id}' 을(를) 불러오는 중…", 0)
         if self.client.alive:
-            self.client.send("load", exp_id=exp_id, preset=preset, seed=self.seed_spin.value())
+            self._drop_seek()
+            seq = self.client.send("load", exp_id=exp_id, preset=preset, seed=self.seed_spin.value())
+            self._forget_branches(seq)  # 불러오기에 실패하면 ack 가 넘어간 뒤 옛 목록으로 돌아온다
         else:
             self.fatal = None
             self._hello = False
             self.model.reset_all()
+            self._reset_worker_views()
             self.client.restart_worker(exp_id, preset, self.seed_spin.value(), None, autoplay=self.autoplay)
 
     # ================================================================== 들여다보기·개입

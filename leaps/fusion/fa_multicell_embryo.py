@@ -23,10 +23,19 @@
     포식 회피 = 효과 크기 × 방어 비중 × (바깥 세포 중 체세포 비율). 그래서 체세포를 바깥에 두는 몸 구조가 유리하다.
     두 모드(발생 규칙 / 단순 부착)에 똑같이 적용해 비교가 공정하다.
 
+포식 한계 K (실험 2 기본 4 → 합체 A 기본 12)
+    포식자는 명세대로 크기 K 이하 덩어리만 삼킨다. 안쪽 세포(같은 덩어리 4-이웃이 4개)는 자기를 포함해 세포가
+    5개 이상(십자 모양)이어야 생기므로, K ≤ 4 면 삼켜질 수 있는 덩어리는 모든 세포가 바깥이고 '바깥 체세포 비율'
+    이 '전체 체세포 비율'과 늘 같다 → 방어 규칙을 켜든 끄든 포식 회피가 똑같아 체세포 배치에 선택이 걸릴 수 없다.
+    K ≥ 5 여야 먹힐 수 있는 덩어리 안에서 배치가 방어를 바꾼다. 기본 12 는 3×3(안쪽 1)·3×4(안쪽 2) 같은 작은
+    몸을 모두 포함해, 세포 하나에서 K 를 넘을 때까지 자라는 동안(어린 몸) 체세포를 바깥에 둔 설계도가 덜 먹힌다.
+    그래서 ``pred_k`` 조정값의 기본값만 바꾸고 포식 규칙(크기 K 이하만 삼킴)은 실험 2 그대로 둔다.
+
 비교: 조정값 '자라는 방식'(재시작)을 '단순 부착(대조)' 으로 두면 실험 2 와 같은 부착·로지스틱 분화 규칙으로 돈다.
 """
 from __future__ import annotations
 
+import dataclasses
 from typing import Any
 
 import numpy as np
@@ -44,7 +53,15 @@ PLAN_EMPTY, PLAN_SOMA, PLAN_GERM = 0, 1, 2
 TYPE_CHANNEL = 1          # 세포 종류를 읽는 NCA 채널 (보이는 색 R)
 GALLERY_N = 6             # 흔한 몸 설계도 갤러리 칸 수
 PLAN_IMAGE_PX = 96        # 설계도 그림 대략 크기
-_HUGE = np.iinfo(np.int64).max // 4
+
+
+def _base_params() -> list[Param]:
+    """실험 2 조정값 그대로, 포식 한계 K 의 기본값만 합체 A 에 맞게 바꾼다 (근거: 모듈 설명 '포식 한계 K')."""
+    return [dataclasses.replace(
+        p, default=12,
+        help=("합체 A 기본 12 (실험 2 는 4). 안쪽 세포는 세포 5개 이상부터 생기므로 K ≤ 4 면 먹히는 덩어리는 "
+              "모두 바깥 세포뿐이라 '방어는 바깥 체세포만 셈' 이 포식 회피를 바꾸지 못한다"))
+        if p.name == "pred_k" else p for p in Multicell.params]
 
 
 class MulticellEmbryo(Multicell):
@@ -53,7 +70,7 @@ class MulticellEmbryo(Multicell):
     description = ("군체가 단순 부착 대신 발생 규칙(NCA)으로 자란다. 배아의 세포 종류가 생식 세포·체세포에 대응한다. "
                    "포식 압력 아래에서 발생 규칙이 방어 세포를 바깥에 두는 몸 구조를 만드는지 본다.")
 
-    params = list(Multicell.params) + [
+    params = _base_params() + [
         Param("dev_mode", "자라는 방식", "dev", choices=("dev", "attach"),
               choice_labels=("발생 규칙 (NCA 설계도)", "단순 부착 (대조, 실험 2)"), live=False, group="발생",
               help="단순 부착이면 실험 2 와 같은 부착 확률·로지스틱 분화 규칙으로 자란다"),
@@ -82,7 +99,9 @@ class MulticellEmbryo(Multicell):
 
     presets = {
         "default": {"predation": True, "max_split": 256},
-        "quick": {"_base": "default", "size": 64, "n_init": 200},
+        # 넓이 1/4: 포식자 80마리를 그대로 두면 밀도가 4배라 몇십 스텝 안에 전멸한다. 같은 밀도(20)여도 K=12 라
+        # 먹히는 크기 폭이 넓고 개체군이 작아 우연한 전멸이 생기므로 16 (800스텝, 시드 15개 모두 생존).
+        "quick": {"_base": "default", "size": 64, "n_init": 200, "n_predators": 16},
         "attach": {"_base": "default", "dev_mode": "attach"},
         "control": {"dev_mode": "dev", "predation": False, "settling": False, "public_goods": False,
                     "max_split": 256},
@@ -203,8 +222,15 @@ class MulticellEmbryo(Multicell):
     def clump_split_size(self) -> np.ndarray:
         if not self.dev_on:
             return super().clump_split_size()
-        # 설계도 밖으로는 붙지 않으므로 쪼개짐 크기는 쓰지 않는다 (설계도가 다 차면 딸세포가 떨어져 나간다)
-        return np.maximum(self.plan_counts() + 1, 2).astype(np.int64) if self.n_clumps else np.zeros(0, np.int64)
+        # 쪼개짐 크기는 쓰지 않는다: 설계도가 다 차면 딸세포가 떨어져 나간다. 붙는 딸세포는 설계도 빈 칸에만
+        # 놓이므로 덩어리 크기 ≤ (설계도 세포 수) + (설계도 밖 세포 수) 이고, 그보다 하나 크게 두면 직선 가르기에
+        # 닿지 않는다. 설계도 밖 세포(NCA 끝 상태에서 가운데 칸이 죽어 창시 세포가 설계도 밖에 남은 경우, 직접 놓은
+        # 덩어리)를 세지 않으면 설계도를 다 채운 몸이 쪼개짐 크기에 닿아 반으로 잘린다.
+        if not self.n_clumps:
+            return np.zeros(0, np.int64)
+        off = np.bincount(self.c_clump, weights=(self.cell_plan_values() == PLAN_EMPTY),
+                          minlength=self.n_clumps).astype(np.int64)
+        return np.maximum(self.plan_counts() + off + 1, 2).astype(np.int64)
 
     def daughter_placement(self, parents, cx, cy, occ):
         if not self.dev_on:

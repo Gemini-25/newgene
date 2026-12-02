@@ -48,8 +48,10 @@ class SimClient:
         self.fatal = None
         self._fatal_delivered = False
         self.exp_id = exp_id
+        # ack0: 새 워커의 ack 를 지금까지 쓴 순번에서 시작한다 (재기동 뒤에도 '보낸 순번 ≤ ack' 비교가 맞게)
         init = dict(exp_id=exp_id, preset=preset, seed=int(seed), overrides=dict(overrides or {}),
-                    memory_mb=self.memory_mb, autoplay=autoplay, speed=int(speed), registry=dict(EXPERIMENTS))
+                    memory_mb=self.memory_mb, autoplay=autoplay, speed=int(speed), registry=dict(EXPERIMENTS),
+                    ack0=self._seq)
         self.started_at = time.perf_counter()
         if self.inprocess:
             from .worker import SimWorker

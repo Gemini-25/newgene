@@ -7,6 +7,8 @@
     - ``seek(step)`` : 그 스텝 이전의 가장 가까운 저장 상태로 돌아가 기록된 개입을 다시 적용하며
       정확히 그 스텝까지 다시 돌린다(결정적이라 같은 상태가 된다).
     - 과거로 간 뒤 ``step()`` 하거나 개입하면 새 분기(branch)가 생긴다. 옛 기록은 그대로 남는다.
+      개입이 아무 일도 하지 않았으면(도구가 None, 조정값이 그대로이거나 잘못된 값) 분기를 만들지 않는다.
+    - 되감을 수 있는 가장 이른 스텝은 ``base_step`` 이다(보통 0, 체크포인트에서 불러오면 그 스텝).
 
 개입 기록
     - 조정값 변경과 도구 사용은 '행동(action)'으로 (스텝, 종류, 내용) 기록되고, 사건(kind="intervention")으로도 남는다.
@@ -107,7 +109,9 @@ class Runner:
         from .registry import get_experiment
 
         self.cls: type[Experiment] = get_experiment(exp) if isinstance(exp, str) else exp
-        self.preset = preset if preset in self.cls.presets else None
+        if preset and preset not in self.cls.presets:
+            raise KeyError(f"'{self.cls.id}' 에 프리셋 '{preset}' 이 없다. 가능한 프리셋: {', '.join(self.cls.presets)}")
+        self.preset = preset or None
         self.seed = int(seed)
         self.base_config = build_config(self.cls.params, self.cls.presets, self.preset, overrides)
         self.snapshot_every = int(snapshot_every or self.cls.snapshot_every or 50)
@@ -122,7 +126,31 @@ class Runner:
         self.branches: dict[int, Branch] = {0: Branch(0, None, 0, label="원본")}
         self.branch_id = 0
         self._next_branch = 1
+        self.base_step = 0          # 되감을 수 있는 가장 이른 스텝 (기록의 시작)
         self._snapshot()
+
+    def _rebase(self, base_state: dict[str, Any], actions=(), state: dict[str, Any] | None = None) -> None:
+        """저장된 상태(체크포인트)에서 기록을 새로 시작한다. 그보다 앞 스텝으로는 되감을 수 없다.
+
+        - base_state: 그 스텝의 '행동 적용 전' 상태 (저장 상태 규약). 그 스텝의 루트 저장 상태가 된다.
+        - actions: 그 스텝까지의 행동 기록 (재현용 설정에 그대로 남는다).
+        - state: 그 스텝의 행동까지 적용된 지금 상태. 없으면 base_state 에 그 스텝의 행동을 적용한다.
+        """
+        self.exp.set_state(base_state)
+        s = int(self.exp.step_count)
+        root = Branch(0, None, s, label="원본")
+        root.actions = [(int(a[0]), a[1], a[2]) for a in actions if int(a[0]) <= s]
+        root.head = s
+        self.branches = {0: root}
+        self.branch_id = 0
+        self._next_branch = 1
+        self.base_step = s
+        self._snapshot()
+        if state is not None:
+            self.exp.set_state(state)
+        else:
+            for kind, payload in self._actions_at(0, s):
+                self._apply_action(kind, payload)
 
     @property
     def branch(self) -> Branch:
@@ -206,7 +234,12 @@ class Runner:
     def run(self, steps: int | None = None, generations: int | None = None, max_seconds: float | None = None,
             until: Callable[[list[Event]], bool] | None = None, max_steps: int | None = None,
             progress: Callable[["Runner"], None] | None = None) -> list[Event]:
-        """조건 중 하나가 될 때까지 돌린다. steps/generations 는 '지금부터 더' 가 아니라 '총' 기준."""
+        """조건 중 하나가 될 때까지 돌린다. steps/generations 는 '지금부터 더' 가 아니라 '총' 기준.
+
+        generations 는 세대형 실험에만 쓴다 (생태형은 세대가 늘지 않아 끝나지 않는다 → ValueError).
+        """
+        if generations is not None and self.cls.kind != "generational":
+            raise ValueError(f"'{self.cls.id}' 는 생태형 실험이라 세대가 없다 — steps 로 길이를 정한다")
         out: list[Event] = []
         t0 = time.perf_counter()
         while True:
@@ -242,27 +275,53 @@ class Runner:
 
     # ------------------------------------------------------------------ 개입
     def set_param(self, name: str, value: Any) -> Any:
-        """live 조정값 변경. 기록에 남고 되감기에서도 재현된다. live 가 아니면 ValueError."""
+        """live 조정값 변경. 기록에 남고 되감기에서도 재현된다. live 가 아니면 ValueError.
+
+        과거를 보는 중이면 새 분기를 만든다 — 단, 값이 잘못됐거나(예외) 지금 값과 같으면 분기 없이 끝난다.
+        """
         p = param_map(self.cls.params)[name]
         if not p.live:
             raise ValueError(f"'{name}' 은 재시작이 필요한 조정값이다 (restart 로 적용)")
-        self._ensure_head()
-        v = self.exp.set_param(name, value)
+        v = p.coerce(value)  # 잘못된 값이면 여기서 예외 — 분기를 만들기 전에
+        if self.viewing_past and name in self.exp.config and self.exp.config[name] == v:
+            return v  # 바뀌는 것이 없다: 분기를 만들지 않는다
+        v = self._act(lambda: self.exp.set_param(name, v), did=lambda _: True)
         self._log_action("param", {"name": name, "value": v},
                          Event(kind=KIND_INTERVENTION, message=f"조정: {p.label} = {p.choice_label(v)}",
                                notify=False, data={"param": name, "value": v}))
         return v
 
     def intervene(self, tool: str, x: int, y: int, radius: int = 2, value: Any = None) -> Event | None:
+        """도구 사용. 도구가 아무 일도 안 했으면(None) 기록하지 않고 None (과거에서는 분기도 만들지 않는다)."""
         if tool not in self.cls.tools:
             raise ValueError(f"이 실험은 '{tool}' 도구를 지원하지 않는다: {self.cls.tools}")
-        self._ensure_head()
-        desc = self.exp.intervene(tool, int(x), int(y), int(radius), value)
+        desc = self._act(lambda: self.exp.intervene(tool, int(x), int(y), int(radius), value))
         if not desc:
             return None
         ev = self.exp.intervention_event(tool, desc, x, y, radius=int(radius), value=value)
         self._log_action("tool", {"tool": tool, "x": int(x), "y": int(y), "radius": int(radius), "value": value}, ev)
         return ev
+
+    def _act(self, fn: Callable[[], Any], did: Callable[[Any], bool] = bool) -> Any:
+        """행동 fn() 을 적용하고 결과를 돌려준다. 분기 끝이면 그냥 적용한다.
+
+        과거를 보는 중이면 행동이 실제로 무언가 했을 때만(did(결과) 가 참) 새 분기를 만들고, 분기점 저장 상태는
+        행동 적용 전 상태로 한다(머리 docstring 의 규약). 예외가 나거나 아무 일도 안 했으면 상태를 되돌리고
+        분기를 만들지 않는다.
+        """
+        if not self.viewing_past:
+            return fn()
+        pre = self.exp.get_state()
+        try:
+            out = fn()
+        except BaseException:
+            self.exp.set_state(pre)
+            raise
+        if not did(out):
+            self.exp.set_state(pre)  # '아무 일도 안 했다' 고 했으니 혹시 건드린 것도 되돌린다
+            return out
+        self._fork(state=pre)
+        return out
 
     def _log_action(self, kind: str, payload: dict, ev: Event) -> None:
         b = self.branch
@@ -276,10 +335,6 @@ class Runner:
             self.exp.set_param(payload["name"], payload["value"])
         elif kind == "tool":
             self.exp.intervene(payload["tool"], payload["x"], payload["y"], payload["radius"], payload["value"])
-
-    def _ensure_head(self) -> None:
-        if self.viewing_past:
-            self._fork()
 
     # ------------------------------------------------------------------ 타임랩스·되감기
     def _snapshot(self) -> None:
@@ -329,27 +384,49 @@ class Runner:
         return [(k, p) for (s, k, p) in b.actions if s == t]
 
     def seek(self, step: int) -> int:
-        """현재 분기의 0..head 사이 스텝으로 간다. 실제로 간 스텝을 돌려준다."""
-        s = int(np.clip(step, 0, self.branch.head))
+        """현재 분기의 base_step..head 사이 스텝으로 간다. 실제로 간 스텝을 돌려준다."""
+        s = int(np.clip(step, self.base_step, self.branch.head))
         if s == self.exp.step_count:
             return s
         return self._restore(s)
 
-    def _restore(self, s: int) -> int:
-        b = self.branch
-        k, blob = self._chain_lookup(b.id, s)
+    def _replay(self, branch_id: int, s: int, final_actions: bool) -> None:
+        """분기 사슬의 저장 상태에서 기록된 행동을 다시 적용하며 스텝 s 까지 돌린다.
+        final_actions 면 스텝 s 의 행동까지 적용한다(분기 끝의 상태)."""
+        k, blob = self._chain_lookup(branch_id, s)
         self.exp.set_state(_unpack(blob))
         for t in range(k, s):
-            for kind, payload in self._actions_at(b.id, t):
+            for kind, payload in self._actions_at(branch_id, t):
                 self._apply_action(kind, payload)
             self.exp.step()
-        if s == b.head:
-            for kind, payload in self._actions_at(b.id, s):
+        if final_actions:
+            for kind, payload in self._actions_at(branch_id, s):
                 self._apply_action(kind, payload)
+
+    def _restore(self, s: int) -> int:
+        b = self.branch
+        s = int(np.clip(s, self.base_step, b.head))
+        self._replay(b.id, s, final_actions=s == b.head)
         return s
 
-    def _fork(self) -> None:
-        """지금(과거) 시점에서 새 분기를 만든다. 옛 분기 기록은 그대로 남는다."""
+    def _pre_action_state(self) -> dict[str, Any]:
+        """지금 스텝의 '행동 적용 전' 상태 (체크포인트용). 지금 상태는 바꾸지 않는다.
+        분기 끝에서 이 스텝에 한 행동이 있으면 저장 상태에서 다시 돌려 얻는다."""
+        s = self.exp.step_count
+        if self.viewing_past or not self._actions_at(self.branch_id, s):
+            return self.exp.get_state()
+        cur = self.exp.get_state()
+        pending = list(self.exp._v_pending)          # set_state 가 비우는 '아직 안 찍힌 사건' 을 지킨다
+        try:
+            self._replay(self.branch_id, s, final_actions=False)
+            return self.exp.get_state()
+        finally:
+            self.exp.set_state(cur)
+            self.exp._v_pending = pending
+
+    def _fork(self, state: dict[str, Any] | None = None) -> None:
+        """지금(과거) 시점에서 새 분기를 만든다. 옛 분기 기록은 그대로 남는다.
+        state: 분기점에 저장할 상태 (기본: 지금 상태). 행동 적용 전 상태여야 한다."""
         parent = self.branch
         s = self.exp.step_count
         nb = Branch(self._next_branch, parent.id, s, label=f"분기 {self._next_branch} (스텝 {s}에서)")
@@ -361,7 +438,7 @@ class Runner:
         nb.head = s
         self.branches[nb.id] = nb
         self.branch_id = nb.id
-        nb.snapshots[s] = _pack(self.exp.get_state())
+        nb.snapshots[s] = _pack(self.exp.get_state() if state is None else state)
         self._enforce_memory()
 
     def switch_branch(self, branch_id: int, step: int | None = None) -> int:
@@ -370,7 +447,7 @@ class Runner:
             raise KeyError(branch_id)
         self.branch_id = branch_id
         b = self.branch
-        target = b.head if step is None else int(np.clip(step, 0, b.head))
+        target = b.head if step is None else int(np.clip(step, self.base_step, b.head))
         return self._restore(target)
 
     # ------------------------------------------------------------------ 기록 읽기

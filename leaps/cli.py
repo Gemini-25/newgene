@@ -47,30 +47,65 @@ def _overrides(args) -> dict:
     return parse_assignments(args.set or [])
 
 
+def _check_preset(cls, preset) -> bool:
+    """없는 프리셋이면 가능한 프리셋을 알려주고 False (조용히 기본값으로 돌리지 않는다)."""
+    if preset and preset not in cls.presets:
+        print(f"'{cls.id}' 에 프리셋 '{preset}' 이 없다. 가능한 프리셋: {', '.join(cls.presets)}", file=sys.stderr)
+        return False
+    return True
+
+
+def _check_generations(cls, generations) -> bool:
+    """생태형 실험은 세대가 늘지 않으므로 --generations 로는 끝나지 않는다."""
+    if generations is not None and cls.kind != "generational":
+        print(f"'{cls.id}' 는 생태형 실험이다 — 생태형 실험은 --steps 를 쓴다 (--generations 는 세대형 전용)",
+              file=sys.stderr)
+        return False
+    return True
+
+
+def _replay_length(cls, cfg: dict, steps, gens) -> tuple[int | None, int | None]:
+    """재현 길이: 명령줄 > 설정 파일의 steps (기록 길이) > 설정 파일의 generations(세대형) > 종류별 기본."""
+    if steps is not None or gens is not None:
+        return steps, gens
+    if cfg.get("steps") is not None:
+        return int(cfg["steps"]), None
+    if cls.kind == "generational":
+        return None, int(cfg["generations"]) if cfg.get("generations") is not None else 20
+    return 1000, None
+
+
 def cmd_run(args) -> int:
+    import warnings
+
     from leaps.core.batch import run_many, summary_plot
-    from leaps.core.io import run_with_actions, runner_from_config, save_yaml
+    from leaps.core.io import load_yaml, run_with_actions, runner_from_config, save_yaml
     from leaps.core.registry import get_experiment
 
     if args.config:
-        runner, actions = runner_from_config(args.config)
-        steps, gens = args.steps, args.generations
-        if steps is None and gens is None:
-            if runner.cls.kind == "generational":
-                gens = 20
-            else:
-                steps = 1000
+        cfg = load_yaml(args.config)
+        cls = get_experiment(cfg["experiment"])
+        if not _check_preset(cls, cfg.get("preset")) or not _check_generations(cls, args.generations):
+            return 2
+        runner, actions = runner_from_config(cfg)
+        steps, gens = _replay_length(cls, cfg, args.steps, args.generations)
         t0 = time.perf_counter()
-        run_with_actions(runner, actions, steps=steps, generations=gens)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            left = run_with_actions(runner, actions, steps=steps, generations=gens)
         out = Path(args.out or f"results/{runner.cls.id}-replay-seed{runner.seed}")
         runner.save_record(out)
         print(f"재현 완료: 스텝 {runner.step_count}, 세대 {runner.generation}, {time.perf_counter() - t0:.1f}초 → {out}")
+        if left:
+            print(f"주의: 기록된 개입 {left}개가 실행 길이 밖이라 적용되지 않았다", file=sys.stderr)
         return 0
 
     if not args.experiment:
         print("실험 이름이 필요하다 (leaps list 로 확인)", file=sys.stderr)
         return 2
     cls = get_experiment(args.experiment)
+    if not _check_preset(cls, args.preset) or not _check_generations(cls, args.generations):
+        return 2
     ov = _overrides(args)
     out = Path(args.out or f"results/{cls.id}-{args.preset}")
     seeds = list(range(args.seed, args.seed + args.seeds))
@@ -158,6 +193,15 @@ def cmd_check(args) -> int:
 
 
 def cmd_gui(args) -> int:
+    if args.experiment:
+        from leaps.core.registry import get_experiment
+
+        try:
+            cls = get_experiment(args.experiment)
+        except Exception:  # noqa: BLE001  불러오기 실패는 화면이 알려준다
+            cls = None
+        if cls is not None and not _check_preset(cls, args.preset):
+            return 2
     try:
         from leaps.viewer.app import main as gui_main
     except ImportError as exc:

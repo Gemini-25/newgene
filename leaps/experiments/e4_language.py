@@ -8,7 +8,10 @@
 개체 = 순환 신경망 (코어 ``BrainSpec(recurrent=True)``)
     입력 (``input_layout()``):
       포식자 칸마다 [보임, dx/시야, dy/시야]  — 칸 수 = max(포식자 종류 수, max_predator_types) (고정 크기)
-      피난처 칸마다 [제자리가 피난처, 북·동·남·서 흐린 밀도 4]  — 그 칸 포식자 종류의 피난처 채널
+      피난처 채널마다 [제자리가 피난처, 북·동·남·서 흐린 밀도 4]  — 포식자 칸이 아니라 피난처 격자 채널
+        (덤불, 나무, …) 마다, 처음 나온 순서로 고정 (``refuge_channels``). 어느 포식자에게 어느 피난처가 맞는지는
+        입력에 들어 있지 않다 — 뇌가 (진화나 학습으로) 알아야 한다. 채널 자리 수 = 처음 채널 수, 단
+        ``reserve_refuge_channels`` 면 포식자 칸 수까지 빈 자리를 둔다 (실행 중 새 피난처를 가진 종류를 더할 수 있게).
       먹이 [북·동·남·서 흐린 밀도 4],  들은 신호 K개 [반경 R 안에 그 신호를 낸 개체가 있음],  에너지 1
     출력: 이동 5 (제자리·북·동·남·서) + 신호 K+1 (0 = 침묵, 1..K = 신호). 각각 가장 큰 쪽 (+잡음).
     신호는 다음 틱에 들린다. 신호를 내면 에너지가 들고(sig_cost), 그 틱에 포식자 눈에 띌 확률이 오른다.
@@ -28,7 +31,7 @@
 측정 (``mi_every`` 스텝마다, 최근 표본 창 ``mi_window``)
     - 뜻 = I(신호; 포식자 종류): 신호를 낸 순간 그 개체에게 보이는 가장 가까운 포식자 종류 (포식자가 보일 때만).
     - 이해 = I(들은 신호; 듣는 쪽 행동): 신호를 들었고 스스로는 포식자를 못 본 개체가, 그 틱에 움직인 뒤
-      어느 피난처 위에 있는가 (0 = 없음, k = k번째 종류의 피난처). 들은 신호는 가장 많이 들린 신호.
+      어느 피난처 위에 있는가 (0 = 없음, k = k번째 피난처 채널 — 입력과 같은 고정 자리). 들은 신호는 가장 많이 들린 신호.
     - 기준선: 표본의 한쪽을 무작위로 섞은 상호정보량의 평균·표준편차 (``shuffled_mi``).
     - 소거 시험: ``signals_off`` 를 켜거나 ``ablate_at`` 스텝부터 신호를 끄고(모두 침묵·못 들음)
       포식자 근처 생존율 = 1 − (포식 사망 / 포식자 시야 안에 있었던 개체·틱) 을 비교한다.
@@ -38,9 +41,12 @@
     - ``plastic`` (클래스 속성, 기본 False): True 면 ``build_genome_spec()`` 이 가소성 마스크·학습률 구간을 더하고
       ``build_brains()`` 가 그것을 뇌에 넣으며, 틱마다 ``learn(reward, info)`` 가 보상 조절 헤비안을 돌린다.
     - ``predator_types()`` / ``add_predator_type()`` / ``predator_spawn_weights()``: 포식자 종류는 데이터 표
-      (``PredatorType``: 키, 이름, 피난처 채널, 색, 장벽 넘기). 시야 입력은 ``max_predator_types`` 칸으로 고정 크기라
-      실행 중에 종류를 더해도 뇌 구조가 그대로다.
+      (``PredatorType``: 키, 이름, 피난처 채널, 색, 장벽 넘기). 시야 입력은 ``max_predator_types`` 칸,
+      피난처 입력은 고정 채널 자리라 실행 중에 종류를 더해도 뇌 구조가 그대로다. 새 피난처 채널은 빈 채널 자리에
+      들어가고, 자리가 없으면(``reserve_refuge_channels = False``) 그런 종류는 더할 수 없다.
     - ``compute_reward(info)``: 보상 신호를 한 곳에서 계산 (기본: 포식자를 피함 +, 다침·죽음 −).
+      info 의 ``expo_type`` / ``killer_type`` = 노출(시야 안 가장 가까운 포식자)·죽음을 일으킨 포식자 종류 칸
+      (-1 = 없음). 포식자는 사냥 수를 채우거나 머무는 시간이 끝나면 그 틱에 사라지므로 ``self.pred`` 로는 알 수 없다.
 """
 from __future__ import annotations
 
@@ -139,6 +145,7 @@ class Language(Experiment):
     # 합체 B 훅
     max_predator_types: ClassVar[int] = 2      # 시야 입력 칸 수 (실행 중 종류를 더하려면 합체에서 늘린다)
     plastic: ClassVar[bool] = False            # 가소성 마스크·학습률 유전자 구간 + 생애 학습
+    reserve_refuge_channels: ClassVar[bool] = True  # 피난처 입력 채널 자리를 포식자 칸 수까지 마련 (실행 중 새 피난처)
 
     params = [
         Param("size", "세계 크기", 64, 24, 160, 8, live=False, group="세계"),
@@ -246,6 +253,10 @@ class Language(Experiment):
         """실행 중 새 포식자 종류를 더한다 (새 포식자 출현). 피난처 채널이 없으면 만든다. 종류 번호를 돌려준다."""
         if len(self.ptypes) >= self.n_slots:
             raise ValueError(f"포식자 종류 칸이 모자란다 (max_predator_types = {self.n_slots})")
+        if pt.refuge not in self.refuge_channels:
+            if len(self.refuge_channels) >= self.n_refuge_ch:
+                raise ValueError(f"피난처 입력 채널 자리가 모자란다 ({self.refuge_channels}): '{pt.refuge}' 을(를) 더할 수 없다")
+            self.refuge_channels.append(pt.refuge)
         if pt.refuge not in self.grid:
             free = ~self._blocked_terrain()
             dens = self.refuge_density(pt.refuge) if density is None else float(density)
@@ -272,7 +283,8 @@ class Language(Experiment):
 
     def compute_reward(self, info: dict[str, Any]) -> np.ndarray:
         """보상 신호 (개체마다). 기본: 포식자 공격 범위 안에서 피난처에 있어 피함 +, 다침·죽음 −.
-        info: escaped / injured / killed [N] bool, ate [N] bool, post [N, n_out] (그 틱에 한 행동)."""
+        info: escaped / injured / killed / exposed [N] bool, expo_type / killer_type [N] int (노출·죽음을 일으킨
+        포식자 종류 칸, -1 = 없음 — 그 포식자는 이미 사라졌을 수 있다), ate [N] bool, post [N, n_out] (그 틱에 한 행동)."""
         n = len(self.px)
         if n == 0 or "escaped" not in info:
             return np.zeros(n, dtype=np.float32)
@@ -299,6 +311,9 @@ class Language(Experiment):
         g["wall"][iwall] = 1
         self.ptypes: list[PredatorType] = list(self.predator_types())
         self.n_slots = max(len(self.ptypes), int(self.max_predator_types))
+        # 피난처 입력은 포식자 칸이 아니라 피난처 채널마다 (처음 나온 순서로 고정, 새 채널은 빈 자리에 덧붙는다)
+        self.refuge_channels: list[str] = list(dict.fromkeys(pt.refuge for pt in self.ptypes))
+        self.n_refuge_ch = max(len(self.refuge_channels), self.n_slots if self.reserve_refuge_channels else 0)
         g.add("food", 0.0)
         for pt in self.ptypes:
             if pt.refuge not in g:
@@ -364,9 +379,9 @@ class Language(Experiment):
 
     # ------------------------------------------------------------------ 입력
     def input_layout(self) -> dict[str, slice]:
-        S, K = self.n_slots, int(self.config["n_signals"])
+        S, C, K = self.n_slots, self.n_refuge_ch, int(self.config["n_signals"])
         out, i = {}, 0
-        for name, size in (("pred", 3 * S), ("refuge", 5 * S), ("food", 4), ("heard", K), ("energy", 1)):
+        for name, size in (("pred", 3 * S), ("refuge", 5 * C), ("food", 4), ("heard", K), ("energy", 1)):
             out[name] = slice(i, i + size)
             i += size
         return out
@@ -432,7 +447,7 @@ class Language(Experiment):
         g = self.grid
         r = int(self.config["sense_radius"])
         area = float((2 * r + 1) ** 2)
-        names = ["food"] + list(dict.fromkeys(pt.refuge for pt in self.ptypes))
+        names = ["food"] + list(self.refuge_channels)
         B = box_sum(np.stack([g[nm] > 0 for nm in names]), r) / area
         return {nm: B[i] for i, nm in enumerate(names)}
 
@@ -448,11 +463,11 @@ class Language(Experiment):
         blur = self._blurred()
         nx = np.mod(self.px[:, None] + DIRS5[None, 1:, 0], self.grid.w)
         ny = np.mod(self.py[:, None] + DIRS5[None, 1:, 1], self.grid.h)
-        ref = np.zeros((n, S, 5), dtype=np.float32)
-        for k, pt in enumerate(self.ptypes):
-            ref[:, k, 0] = self.grid[pt.refuge][self.py, self.px] > 0
-            ref[:, k, 1:] = blur[pt.refuge][ny, nx]
-        x[:, lay["refuge"]] = ref.reshape(n, 5 * S)
+        ref = np.zeros((n, self.n_refuge_ch, 5), dtype=np.float32)
+        for k, ch in enumerate(self.refuge_channels):     # 피난처 채널마다 (포식자 종류와 무관한 고정 자리)
+            ref[:, k, 0] = self.grid[ch][self.py, self.px] > 0
+            ref[:, k, 1:] = blur[ch][ny, nx]
+        x[:, lay["refuge"]] = ref.reshape(n, -1)
         x[:, lay["food"]] = blur["food"][ny, nx]
         x[:, lay["heard"]] = np.minimum(heard, 1.0)
         x[:, lay["energy"]] = (self.energy / float(self.config["birth_energy"]))[:, None]
@@ -557,8 +572,9 @@ class Language(Experiment):
                 self.ms.push(sig=sg[s][p] - 1, ctx=near[p] + 1, isl=isl[p])
         h = np.nonzero((heard.sum(1) > 0) & ~vis["seen"].any(1))[0]
         if len(h):
-            R = self._refuge_stack()
-            on = R[:, self.py[h], self.px[h]]                       # [S, len(h)]
+            g = self.grid
+            # 행동 = 올라선 피난처 '채널' (입력과 같은 고정 자리: 0 = 없음, k = k번째 피난처 채널)
+            on = np.stack([g[ch][self.py[h], self.px[h]] > 0 for ch in self.refuge_channels])   # [채널, len(h)]
             beh = np.where(on.any(0), np.argmax(on, axis=0) + 1, 0)
             self.mu.push(heard=np.argmax(heard[h], axis=1), beh=beh)
 
@@ -586,6 +602,9 @@ class Language(Experiment):
         g = self.grid
         n = len(self.px)
         out = {k: np.zeros(n, dtype=bool) for k in ("escaped", "injured", "killed", "exposed")}
+        # 노출·죽음을 일으킨 포식자 종류 칸 (-1 = 없음). 포식자는 이 함수 끝에서 사라질 수 있으므로 지우기 전에 남긴다
+        out["expo_type"] = np.full(n, -1, dtype=np.int64)     # 시야 안 가장 가까운 포식자
+        out["killer_type"] = np.full(n, -1, dtype=np.int64)   # 죽인 포식자
         P = self.pred
         m = len(P)
         if m == 0:
@@ -596,6 +615,10 @@ class Language(Experiment):
         if n:
             i, j, d2 = g.pairs_within(self.px, self.py, P[:, 0], P[:, 1], float(c["pred_vision"]))
             out["exposed"][i] = True
+            if len(i):
+                o = np.lexsort((d2, i))
+                near = np.r_[True, i[o][1:] != i[o][:-1]]
+                out["expo_type"][i[o][near]] = P[j[o][near], 2]
             hid = R[P[j, 2], self.py[i], self.px[i]]
             p = float(c["pred_detect"]) + float(c["sig_visibility"]) * (self.sig[i] > 0)
             noticed = ~hid & (self.rng.random(len(i)) < p)
@@ -636,6 +659,7 @@ class Language(Experiment):
                 jj = jj[k]
                 kill = self.rng.random(len(prey)) < float(c["kill_prob"])
                 out["killed"][prey[kill]] = True
+                out["killer_type"][prey[kill]] = P[jj[kill], 2]
                 out["injured"][prey[~kill]] = True
                 self.energy[prey[~kill]] -= np.float32(c["injury"])
                 self.hurt[prey[~kill]] = True
@@ -754,8 +778,9 @@ class Language(Experiment):
             st["mi_meaning"] = st["mi_meaning_base"] = st["mi_meaning_sd"] = 0.0
         hs, beh = self.mu.view("heard", "beh")
         if len(hs) >= 2:
-            st["mi_understand"] = mutual_information(hs, beh, K, S + 1)
-            st["mi_understand_base"], st["mi_understand_sd"] = shuffled_mi(hs, beh, self.rng, nsh, K, S + 1)
+            nb = self.n_refuge_ch + 1
+            st["mi_understand"] = mutual_information(hs, beh, K, nb)
+            st["mi_understand_base"], st["mi_understand_sd"] = shuffled_mi(hs, beh, self.rng, nsh, K, nb)
         else:
             st["mi_understand"] = st["mi_understand_base"] = st["mi_understand_sd"] = 0.0
         st["dialect"] = self._dialect(sig[pres], ctx[pres] - 1, isl[pres])

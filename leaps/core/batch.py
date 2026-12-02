@@ -48,13 +48,15 @@ def run_once(exp_id: str, preset: str | None = "default", seed: int = 0, overrid
              steps: int | None = None, generations: int | None = None, max_seconds: float | None = None,
              out_dir: str | None = None, catch: bool = False) -> RunResult:
     """한 번 돌리고 결과를 돌려준다. steps/generations/max_seconds 가 다 없으면 실험 종류별 기본
-    (생태형 1000 스텝, 세대형 20 세대)."""
+    (생태형 1000 스텝, 세대형 20 세대). 없는 프리셋이면 KeyError, 생태형에 generations 를 주면 ValueError."""
     from .runner import Runner
 
     t0 = time.perf_counter()
     try:
         r = Runner(exp_id, preset=preset, seed=seed, overrides=overrides, record=True,
-                   snapshot_every=10 ** 9)  # 배치에서는 타임랩스 저장을 끈다
+                   snapshot_every=10 ** 9)  # 배치에서는 타임랩스 저장을 끈다 (없는 프리셋이면 여기서 KeyError)
+        if generations is not None and r.cls.kind != "generational":
+            raise ValueError(f"'{r.cls.id}' 는 생태형 실험이라 세대가 없다 — steps 로 길이를 정한다")
         if steps is None and generations is None and max_seconds is None:
             if r.cls.kind == "generational":
                 generations = 20

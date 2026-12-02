@@ -44,13 +44,15 @@ STEP_CMD_MAX = 100_000
 class SimWorker:
     def __init__(self, cmd_q, out_q, exp_id: str | None = None, preset: str | None = "default", seed: int = 0,
                  overrides: dict | None = None, memory_mb: float = 512.0, autoplay: bool = False,
-                 speed: int = 1, registry: dict | None = None):
+                 speed: int = 1, registry: dict | None = None, ack0: int = 0):
         self.cmd_q = cmd_q
         self.out_q = out_q
         self.running = True
         self.memory_mb = float(memory_mb)
         self.notes: list[dict] = []
-        self.ack = 0
+        # 처리한 마지막 명령 순번. 재기동한 워커는 화면(SimClient)이 그때까지 쓴 순번에서 이어 센다:
+        # 옛 워커로 보냈지만 처리되지 못한 명령은 다시 오지 않으므로 '처리됨(지난 일)' 으로 본다.
+        self.ack = int(ack0)
         self.mode = "play" if autoplay else "pause"
         self.speed = int(speed)
         self.renders = 0          # 시험용: render() 호출 수
@@ -202,8 +204,7 @@ class SimWorker:
             r.seek(int(a["step"]))
             self.version += 1
         elif name == "switch_branch":
-            r.switch_branch(int(a["id"]), a.get("step"))
-            self.version += 1
+            self._switch_branch(a)
         elif name == "set_param":
             try:
                 v = r.set_param(a["name"], a["value"])
@@ -232,6 +233,24 @@ class SimWorker:
             self._note("registry", items=scan_registry())
         else:
             self._error(f"알 수 없는 명령: {name}")
+
+    def _switch_branch(self, a: dict) -> None:
+        """분기 전환. 화면의 분기 목록은 재시작·실험 전환·재기동 직후 잠깐 옛 실행의 것일 수 있으므로
+        없는 분기 id 는 워커를 죽이지 않고 오류로 알린다."""
+        r = self.runner
+        try:
+            bid = int(a["id"])
+            step = a.get("step")
+            step = None if step is None else int(step)
+        except (KeyError, TypeError, ValueError):
+            self._error(f"분기를 옮기지 못했습니다: 잘못된 분기 번호 {a.get('id')!r}")
+            return
+        if bid not in r.branches:
+            self._error(f"없는 분기입니다: {bid} (재시작이나 실험 전환으로 사라진 기록입니다)")
+            self.sent_status = None  # 화면의 분기 목록을 다음 프레임에서 바로 다시 맞춘다
+            return
+        r.switch_branch(bid, step)
+        self.version += 1
 
     def _intervene(self, a: dict) -> None:
         r = self.runner

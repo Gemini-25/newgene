@@ -20,7 +20,7 @@
                              실제로 전달될 때까지 다음 프레임에 계속 실린다.
     {"type": "fatal", "traceback": str}   워커가 죽었다.
 
-프레임 필드: ack(처리한 마지막 명령 순번), step, generation, head, branch, past, mode, speed, sps,
+프레임 필드: ack(처리한 마지막 명령 순번. 재기동한 워커는 SimClient 가 그때까지 쓴 순번에서 이어 센다), step, generation, head, branch, past, mode, speed, sps,
     image?(새 화면), series?({"reset": bool, "data": {키: (유지할 행 수, steps, gens, values)}}),
     events?((유지할 개수, [사건 dict ...])), panels?(panel_data), config?, status?(분기·메모리·연산 장치),
     selection?(선택한 개체의 최신 들여다보기), notes?([알림 dict ...]).

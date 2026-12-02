@@ -3,7 +3,8 @@
 세계
     64×64 토러스 격자에 두 색(A, B)의 먹이. 하나는 영양, 하나는 독. 어느 쪽이 독인지는 주기 P(세대)마다
     뒤바뀐다 (P: 매 생애 / 10세대 / 100세대 / 안 바뀜). 뒤바뀜은 notify=False 사건 "swap" 으로 내고
-    그래프에 세로선으로 표시한다.
+    그래프에 세로선으로 표시한다. P 는 프리셋 p1 / p10 / p100 / pinf 로 고르고, 실행 중에 조정값으로 바꾸면
+    바로 반영된다(세대 수가 새 P 의 배수가 되는 세대 끝에 뒤바뀜). 2×2 비교 모드에서는 P 조정값을 무시한다.
 
 개체 (뇌 = 은닉층 없는 작은 신경망, 코어 ``Brains``)
     입력 11개: 제자리·북·동·남·서 5칸 × (A 먹이 있음, B 먹이 있음) = 10, 배고픔 1  (+ 편향)
@@ -19,6 +20,7 @@
 비용·적합도
     틱마다 에너지 −(대사 비용 + 학습 비용 계수 × 학습률). 영양 +영양 에너지, 독 −독 피해.
     에너지가 0 이하가 되면 죽는다(세계에서 사라짐). 적합도 = 생애 끝 에너지(0 아래는 0).
+    죽은 개체(굶어 죽음, 지우개로 제거)의 적합도는 0 이다.
     어린 시기에는 독을 먹어 봐야 배우므로(시행착오) 손해를 본다.
 
 진화: 세대형 GA(개체 200, 토너먼트 선택, 교차, 엘리트). 1 스텝 = 생애의 1 틱, 생애 길이 틱마다 1 세대.
@@ -59,6 +61,13 @@ COMPARE_PERIODS = (1, 10, 100, 0)                 # 2×2 비교의 조건 (0 = �
 PERIOD_LABELS = {1: "P1", 10: "P10", 100: "P100", 0: "Pinf"}
 PERIOD_NAMES = {1: "P=1 (매 생애)", 10: "P=10", 100: "P=100", 0: "P=∞ (안 바뀜)"}
 
+# 현상 목표 '본능화' 판정의 측정 정의 (조정값이 아니라 판정 기준)
+ASSIM_HEAD = 5            # '처음' = 앞 5세대
+ASSIM_TAIL = 0.1          # '끝' = 마지막 10% 세대 (RunResult.mean_last 와 같은 창)
+ASSIM_INST_RISE = 0.1     # 본능 정답률이 처음보다 이만큼 넘게 올라야 '오른다'
+ASSIM_LR_DROP_REL = 0.2   # 학습률 끝 평균이 최고점보다 (최고점 × 이 비율) 넘게 낮아야 '내려간다'
+ASSIM_LR_DROP_ABS = 0.02  # ... 그리고 이 값보다 넘게 낮아야 한다 (잡음 수준의 차이는 하강이 아니다)
+
 # 화면 색
 BG = np.array([18, 18, 26], dtype=np.uint8)
 FOOD_COL = {1: np.array([220, 90, 220], dtype=np.uint8), 2: np.array([70, 210, 220], dtype=np.uint8)}  # A, B
@@ -70,6 +79,24 @@ GAP_COL = np.array([90, 90, 100], dtype=np.uint8)
 
 def period_label(p: int) -> str:
     return PERIOD_LABELS.get(int(p), f"P{int(p)}")
+
+
+def lr_declined(lr) -> tuple[bool, float, float]:
+    """학습률 시계열이 실제로 내려갔는가 → (판정, 최고점, 끝 평균).
+
+    최고점이 끝 구간(마지막 ASSIM_TAIL)보다 앞에 있고, 끝 구간 평균이 최고점보다
+    max(ASSIM_LR_DROP_ABS, ASSIM_LR_DROP_REL × 최고점) 넘게 낮아야 참이다. 계속 오르는 시계열(최고점이
+    끝에 있음)이나 잡음만 있는 평탄한 시계열은 거짓이다.
+    """
+    lr = np.asarray(lr, dtype=np.float64)
+    if not np.isfinite(lr).any():
+        return False, float("nan"), float("nan")
+    k = max(1, int(len(lr) * ASSIM_TAIL))
+    peak_i = int(np.nanargmax(lr))
+    peak = float(lr[peak_i])
+    tail = float(np.nanmean(lr[-k:]))
+    margin = max(ASSIM_LR_DROP_ABS, ASSIM_LR_DROP_REL * abs(peak))
+    return bool(peak_i < len(lr) - k and tail < peak - margin), peak, tail
 
 
 class FoodLearning(Experiment):
@@ -85,7 +112,9 @@ class FoodLearning(Experiment):
         Param("compare", "2×2 비교 (P 4개를 나란히)", False, live=False, group="실험",
               help="켜면 P = 1, 10, 100, ∞ 개체군 4개를 같이 돌린다 (뒤바뀜 주기 조정값은 무시)"),
         Param("period", "뒤바뀜 주기 P", 10, choices=(1, 10, 100, 0),
-              choice_labels=("매 생애", "10세대", "100세대", "안 바뀜"), group="환경"),
+              choice_labels=("매 생애", "10세대", "100세대", "안 바뀜"), group="환경",
+              help="실행 중에 바꾸면 바로 반영된다: 세대 수가 새 P 의 배수가 되는 세대 끝에 먹이가 뒤바뀐다. "
+                   "2×2 비교 모드에서는 무시한다 (P = 1, 10, 100, ∞ 고정). 프리셋 p1/p10/p100/pinf 로도 고른다."),
         Param("size", "세계 크기", 64, 16, 128, 8, live=False, group="환경"),
         Param("food_density", "먹이 밀도 (생애 시작)", 0.3, 0.0, 1.0, 0.01, group="환경"),
         Param("food_regrow", "먹이 재생 확률 (빈칸·틱당)", 0.01, 0.0, 0.2, 0.001, group="환경"),
@@ -116,6 +145,11 @@ class FoodLearning(Experiment):
         "default": {},
         "quick": {"size": 48, "n_pop": 150, "lifetime": 45},
         "compare": {"compare": True},
+        # 조작 변수 P 를 고르는 프리셋 (명세: '화면의 프리셋 버튼으로 고른다')
+        "p1": {"period": 1},
+        "p10": {"period": 10},
+        "p100": {"period": 100},
+        "pinf": {"period": 0},
         "test": {"compare": True, "size": 24, "n_pop": 40, "lifetime": 15, "food_density": 0.2,
                  "food_regrow": 0.03, "lr_init": 0.05, "ev_lr": 0.08, "ev_instinct": 0.6, "mutation": 0.15},
     }
@@ -172,6 +206,12 @@ class FoodLearning(Experiment):
 
     def build_brains(self, G: np.ndarray) -> Brains:
         return Brains.from_genomes(self.bspec, G, self.gspec, "brain_w", "brain_plastic", "brain_lr")
+
+    def on_param_change(self, name: str, value) -> None:
+        # 뒤바뀜 판정(_end_generation)은 self.periods 를 본다 — config 만 바꾸면 예전 P 로 계속 돈다.
+        # self.periods 는 get_state 에 들어가고 되감기 재생도 set_param → 여기를 거치므로 결정적이다.
+        if name == "period" and not self.config["compare"]:
+            self.periods = [int(value)]
 
     def _new_life(self) -> None:
         """새 생애: 먹이를 새로 깔고, 개체를 흩뿌리고, 뇌를 타고난 가중치로."""
@@ -254,7 +294,7 @@ class FoodLearning(Experiment):
 
     def _end_generation(self) -> None:
         c = self.config
-        fit = np.maximum(self.energy, 0.0).astype(np.float64)
+        fit = np.where(self.alive, np.maximum(self.energy, 0.0), 0.0).astype(np.float64)   # 죽은 개체는 0
         self._record_stats(fit)
         ga = GA(self.gspec, selection="tournament", tournament_k=int(c["tournament"]),
                 elite=min(int(c["elite"]), self.n_pop), crossover_rate=float(c["crossover"]),
@@ -465,6 +505,7 @@ class FoodLearning(Experiment):
             dx = np.mod(self.px - cx + self.w // 2, self.w) - self.w // 2
             dy = np.mod(self.py - cy + self.h // 2, self.h) - self.h // 2
             kill = self.alive & (self.cond == ci) & (dx * dx + dy * dy <= rc * rc + rc * 0.5)
+            self.energy[kill] = 0.0             # 제거한 개체는 에너지(= 적합도)도 0 — 번식하지 못한다
             self.alive &= ~kill
             return f"지우개: 먹이 {len(bx)}칸, 개체 {int(kill.sum())} 제거"
         if tool == "swap":
@@ -488,10 +529,11 @@ class FoodLearning(Experiment):
             good = 0
             notes = []
             for r in runs:
-                i0, i1 = r.series["instinct"][:5].mean(), r.mean_last("instinct", 0.1)
-                l0, l1 = r.series["lr_mean"].max(), r.mean_last("lr_mean", 0.1)
-                good += (i1 > i0 + 0.1) and (l1 < l0)
-                notes.append(f"본능 {i0:.2f}→{i1:.2f}, 학습률 최고 {l0:.3f}→끝 {l1:.3f}")
+                i0, i1 = float(np.nanmean(r.series["instinct"][:ASSIM_HEAD])), r.mean_last("instinct", ASSIM_TAIL)
+                lr_down, l0, l1 = lr_declined(r.series["lr_mean"])
+                good += bool((i1 > i0 + ASSIM_INST_RISE) and lr_down)
+                notes.append(f"본능 {i0:.2f}→{i1:.2f}, 학습률 최고 {l0:.3f}→끝 {l1:.3f}"
+                             f"{'' if lr_down else ' (하강 아님)'}")
             return good >= 0.8 * len(runs), f"{good}/{len(runs)} — " + "; ".join(notes[:3])
 
         return [

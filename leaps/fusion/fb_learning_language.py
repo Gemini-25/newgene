@@ -7,13 +7,18 @@
     유전자 = 실험 4 뇌 가중치(brain_w) + 실험 1 식 가소성 마스크(brain_plastic) + 학습률(brain_lr).
     ``Language.plastic = True`` 훅이 구간을 붙이고, 틱마다 보상 조절 헤비안(Δw = η·r·x·y)으로 배운다.
     보상 = 포식자를 피함(피난처에 있어 공격을 막음) +, 다침·죽음 − (``compute_reward``)
-         + 포식자 시야 안에서 가장 가까운 포식자의 피난처 위에 있음 + / 드러나 있음 −.
+         + 포식자 시야 안에 있을 때 그 포식자의 피난처 위에 있음 + / 드러나 있음 −.
+           '그 포식자' = 죽었으면 죽인 포식자, 아니면 시야 안 가장 가까운 포식자 (``_cause_types``).
+           포식자는 사냥 수를 채우거나 머무는 시간이 끝나면 그 틱에 사라지므로, 지우기 전에
+           ``_predators_step`` 이 info 에 남긴 종류(``killer_type`` / ``expo_type``)를 쓴다.
     (공격 순간에만 보상을 주면 너무 드물어 '경보를 듣고 → 맞는 피난처로' 를 배울 수 없다.)
     배운 가중치는 자식에게 물려주지 않는다(라마르크 아님) — 자식은 유전자의 타고난 가중치로 태어난다.
 
 새 포식자 출현 (조작 변수: '새 포식자 출현 주기')
     포식자 칸은 3개: 하늘(덤불), 땅(나무), 그리고 '새 포식자' 칸. 주기마다 새 칸에 새 종이 나타나는데,
-    숨어야 할 피난처가 바로 전 새 종과 반대다. 그래서 새 칸에 대한 타고난 반응(그 칸을 보면 어디로 가고
+    숨어야 할 피난처가 바로 전 새 종과 반대다. 피난처 입력은 포식자 칸이 아니라 [덤불, 나무] 두 채널로 고정돼
+    있어서(``reserve_refuge_channels = False``) 새 종이 바뀌어도 입력의 뜻은 그대로다 — 어느 피난처가 맞는지는
+    입력에 없다. 그래서 새 칸에 대한 타고난 반응(그 칸 포식자나 그 경보를 들으면 덤불·나무 중 어디로 가고
     무슨 신호를 낼지)은 주기마다 틀려지고, 배워야 맞출 수 있다 (실험 1 의 먹이 뒤바뀜과 같은 구조).
     하늘·땅 포식자의 대응은 늘 같아서 타고난 경보음으로 충분하다.
     → 주기가 짧으면 학습(가소성)이, 길거나 없으면 타고난 경보음이 이길 것으로 기대한다.
@@ -24,7 +29,8 @@
     실효 학습률 = 학습률 유전자 × 가소성 가중치 비율 (개체 평균)
     신호 경로 가소성 = '들은 신호' 입력과 '신호' 출력에 닿는 가중치 중 가소성 비율
     배운 변화량 = 신호 경로 가중치가 타고난 값에서 배워서 바뀐 평균 크기
-    원래/새 포식자 생존율 = 1 − (그 종류에게 죽음 / 그 종류 시야 노출), 최근 창(감쇠 누적)
+    원래/새 포식자 생존율 = 1 − (그 종류에게 죽음 / 그 종류 시야 노출), 최근 창(감쇠 누적).
+        죽음은 죽인 포식자 종류로, 노출은 시야 안 가장 가까운 포식자 종류로 나눈다 (죽은 개체는 죽인 종류로).
 """
 from __future__ import annotations
 
@@ -48,6 +54,7 @@ class LearningLanguage(Language):
                    "조절해서, 타고난 경보음과 배운 어휘 중 무엇이 이기는지 본다.")
     plastic: ClassVar[bool] = True
     max_predator_types: ClassVar[int] = 3
+    reserve_refuge_channels: ClassVar[bool] = False   # 새 종은 덤불·나무만 쓴다 → 피난처 입력은 [덤불, 나무] 고정
 
     params = list(Language.params) + list(REWARD_PARAMS) + [
         Param("plastic_init", "처음 가소성 성향 (마스크 평균)", -0.5, -1.0, 1.0, 0.05, live=False, group="학습",
@@ -178,7 +185,7 @@ class LearningLanguage(Language):
 
     def compute_reward(self, info: dict[str, Any]) -> np.ndarray:
         r = super().compute_reward(info)
-        near_t, idx = self._nearest_types(info)
+        near_t, idx = self._cause_types(info)
         self._count_by_type(info, near_t, idx)
         c = self.config
         if len(idx) and (float(c["reward_safe"]) > 0 or float(c["reward_exposed"]) > 0):
@@ -190,21 +197,24 @@ class LearningLanguage(Language):
                 r[ii] += np.where(hidden, float(c["reward_safe"]), -float(c["reward_exposed"])).astype(np.float32)
         return r
 
-    def _nearest_types(self, info: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
-        """노출되거나 죽은 개체 번호와, 그 개체에게 가장 가까운 포식자의 종류 칸 (-1 = 없음)."""
+    def _cause_types(self, info: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
+        """(그 노출·죽음을 일으킨 포식자 종류 칸 (-1 = 없음), 노출되거나 죽은 개체 번호).
+
+        죽은 개체 = 죽인 포식자, 노출만 된 개체 = 시야 안 가장 가까운 포식자. 그 포식자는 이 틱에 사냥 수를
+        채우거나 머무는 시간이 끝나 이미 ``self.pred`` 에서 지워졌을 수 있으므로, 지우기 전에
+        ``_predators_step`` 이 info 에 남긴 ``killer_type`` / ``expo_type`` 을 쓴다."""
         n = len(self.px)
         empty = np.zeros(0, dtype=np.int64)
-        if n == 0 or "exposed" not in info or not len(self.pred):
+        if n == 0 or "exposed" not in info:
             return empty, empty
         idx = np.nonzero(info["exposed"] | info["killed"])[0]
         if not len(idx):
             return empty, empty
-        j, _, _, _ = self.grid.nearest(self.px[idx], self.py[idx], self.pred[:, 0], self.pred[:, 1])
-        t = np.where(j >= 0, self.pred[np.maximum(j, 0), 2], -1)
+        t = np.where(info["killed"][idx], info["killer_type"][idx], info["expo_type"][idx])
         return t.astype(np.int64), idx
 
     def _count_by_type(self, info: dict[str, Any], near_t: np.ndarray, idx: np.ndarray) -> None:
-        """노출·죽음을 가장 가까운 포식자가 원래 종인지 새 종인지로 나눠 센다 (감쇠 누적)."""
+        """노출·죽음을 일으킨 포식자(``_cause_types``)가 원래 종인지 새 종인지로 나눠 센다 (감쇠 누적)."""
         self.expo_type *= self.surv_decay
         self.kill_type *= self.surv_decay
         if not len(idx):
@@ -283,11 +293,12 @@ class LearningLanguage(Language):
             pt = self.new_species()
             return f"{pt.name} 출현 ({pt.refuge_name}에 숨어야 피함)"
         if tool == "pred_new":
+            cx, cy = self._cell(x, y)
+            cx, cy = cx % self.grid.w, cy % self.grid.h
+            if self.grid["wall"][cy, cx] > 0:
+                return None              # 아무것도 바꾸지 않고 끝낸다 (None 은 개입으로 기록되지 않는다)
             if len(self.ptypes) <= NOVEL_SLOT:
                 self.new_species()
-            cx, cy = self._cell(x, y)
-            if self.grid["wall"][cy, cx] > 0:
-                return None
             self._add_predators([cx], [cy], [NOVEL_SLOT])
             return f"{self.ptypes[NOVEL_SLOT].name} 투입"
         return super().intervene(tool, x, y, radius, value)

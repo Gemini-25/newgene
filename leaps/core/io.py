@@ -5,6 +5,8 @@
     experiment: e1
     preset: quick
     seed: 3
+    steps: 1500                        # 실행 길이 (기록의 마지막 스텝) — --steps/--generations 가 없으면 이만큼
+    generations: 0                     # 참고용: 그때의 세대
     params: {flip_period: 10, ...}     # 완전한 설정
     actions: [[120, tool, {...}], ...] # 선택: 개입 기록 (재현용)
 """
@@ -14,6 +16,7 @@ import csv
 import json
 import os
 import pickle
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -44,11 +47,24 @@ def load_yaml(path) -> dict:
         return yaml.safe_load(f) or {}
 
 
+def _head_generation(runner) -> int | None:
+    """현재 분기 끝(head)의 세대. 과거를 보는 중이면 지표 기록에서 찾는다 (없으면 None)."""
+    if not runner.viewing_past:
+        return int(runner.generation)
+    for st, gs, _ in runner.branch.series.values():
+        if st and st[-1] == runner.head:
+            return int(gs[-1])
+    return None
+
+
 def run_config(runner) -> dict:
+    """현재 분기 기록을 처음부터 재현하는 설정: 시드 + 완전한 설정 + 개입 기록 + 길이(분기의 마지막 스텝)."""
     return {
         "experiment": runner.cls.id,
         "preset": runner.preset,
         "seed": runner.seed,
+        "steps": int(runner.head),
+        "generations": _head_generation(runner),
         "params": dict(runner.base_config),
         "actions": [list(a) for a in runner.actions()],
     }
@@ -99,10 +115,25 @@ def read_metrics_csv(path) -> dict[str, np.ndarray]:
     return {k: np.asarray(v) for k, v in cols.items()}
 
 
+CHECKPOINT_FORMAT = 2
+
+
 def save_checkpoint(runner, path) -> None:
-    """현재 상태를 통째로 저장 (설정 + 실험 상태 + 개입 기록)."""
+    """현재 상태를 통째로 저장 (설정 + 실험 상태 + 지금 상태에 이른 개입 기록).
+
+    - config.actions / config.steps: 지금 스텝까지 (과거를 보는 중이면 그 스텝의 행동은 아직 적용 전이라 뺀다).
+    - state: 지금 상태. base_state: 지금 스텝에 한 행동이 있으면 그 '행동 적용 전' 상태 (되감기 저장 상태 규약).
+    """
     Path(path).parent.mkdir(parents=True, exist_ok=True)
-    data = {"config": run_config(runner), "state": runner.exp.get_state(), "step": runner.step_count}
+    s = runner.step_count
+    past = runner.viewing_past
+    cfg = run_config(runner)
+    cfg["steps"] = int(s)
+    cfg["generations"] = int(runner.generation)
+    cfg["actions"] = [a for a in cfg["actions"] if a[0] < s or (a[0] == s and not past)]
+    data = {"format": CHECKPOINT_FORMAT, "config": cfg, "state": runner.exp.get_state(), "step": s}
+    if any(a[0] == s for a in cfg["actions"]):
+        data["base_state"] = runner._pre_action_state()
     tmp = str(path) + ".tmp"
     with open(tmp, "wb") as f:
         pickle.dump(data, f, protocol=pickle.HIGHEST_PROTOCOL)
@@ -110,17 +141,27 @@ def save_checkpoint(runner, path) -> None:
 
 
 def load_checkpoint(path):
-    """체크포인트에서 Runner 를 만든다(그 시점부터 이어 돌릴 수 있다)."""
+    """체크포인트에서 Runner 를 만든다(그 시점부터 이어 돌릴 수 있다).
+
+    체크포인트 스텝(``runner.base_step``)보다 앞으로는 되감을 수 없다. 개입 기록과 프리셋 이름은 이어받으므로
+    불러온 실행기의 run_config()/save_record() 는 처음부터 재현되는 설정을 쓴다.
+    """
     from .runner import Runner
 
     with open(path, "rb") as f:
         data = pickle.load(f)
     cfg = data["config"]
     r = Runner(cfg["experiment"], preset=None, seed=cfg["seed"], overrides=cfg["params"])
-    r.exp.set_state(data["state"])
-    r.branch.head = r.exp.step_count
-    r.branch.snapshots.clear()
-    r._snapshot()
+    r.preset = cfg.get("preset") or None
+    state = data["state"]
+    actions = [tuple(a) for a in cfg.get("actions") or []]
+    if data.get("format", 1) >= 2:
+        base = data.get("base_state", state)
+    else:  # 옛 형식: 상태에 그 스텝의 행동이 이미 들어 있어 되감기에서 두 번 적용되지 않게 뺀다
+        base = state
+        s = int(state.get("step_count", data.get("step", 0)))
+        actions = [a for a in actions if int(a[0]) < s]
+    r._rebase(base, actions, state=state)
     return r
 
 
@@ -137,8 +178,13 @@ def runner_from_config(path_or_dict):
     return r, [tuple(a) for a in cfg.get("actions") or []]
 
 
-def run_with_actions(runner, actions, steps: int | None = None, generations: int | None = None) -> None:
-    """기록된 개입을 제 스텝에 적용하며 돌린다(재현)."""
+def run_with_actions(runner, actions, steps: int | None = None, generations: int | None = None) -> int:
+    """기록된 개입을 제 스텝에 적용하며 돌린다(재현). 길이 안에 적용하지 못한 개입 수를 돌려준다(있으면 경고).
+
+    generations 는 세대형 실험에만 쓴다 (생태형은 끝나지 않는다 → ValueError).
+    """
+    if generations is not None and runner.cls.kind != "generational":
+        raise ValueError(f"'{runner.cls.id}' 는 생태형 실험이라 세대가 없다 — steps 로 길이를 정한다")
     pending = sorted(actions, key=lambda a: a[0])
     i = 0
 
@@ -161,6 +207,11 @@ def run_with_actions(runner, actions, steps: int | None = None, generations: int
         if steps is None and generations is None:
             break
         runner.step()
+    left = len(pending) - i
+    if left:
+        warnings.warn(f"기록된 개입 {left}개가 적용되지 않았다 (스텝 {pending[i][0]}부터; 실행은 스텝 "
+                      f"{runner.step_count}에서 끝남) — 실행 길이가 기록보다 짧다", UserWarning, stacklevel=2)
+    return left
 
 
 def user_preset_dir(exp_id: str) -> Path:
