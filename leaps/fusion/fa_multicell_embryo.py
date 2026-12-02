@@ -293,11 +293,20 @@ class MulticellEmbryo(Multicell):
         return has, tx, ty
 
     def _boundary(self) -> np.ndarray:
-        """세포마다 바깥(같은 덩어리 4-이웃이 4개 미만) 여부 [N]."""
+        """세포마다 바깥(같은 덩어리 4-이웃이 4개 미만) 여부 [N].
+
+        한 스텝에 여러 번 불리므로, 세포 배치가 정확히 같을 때만 지난 결과를 다시 쓴다
+        (키 = 배치 배열들의 바이트 그대로 → 결과가 언제나 새로 계산한 것과 같다)."""
         if self.n_cells == 0:
             return np.zeros(0, dtype=bool)
+        key = b"".join(a.tobytes() for a in (self.c_clump, self.c_ox, self.c_oy, self.k_x, self.k_y))
+        cache = getattr(self, "_v_boundary", None)
+        if cache is not None and cache[0] == key:
+            return cache[1]
         cx, cy = self.cell_positions()
-        return self._same_clump_neighbours(self.occupancy(cx, cy), cx, cy) < 4
+        b = self._same_clump_neighbours(self.occupancy(cx, cy), cx, cy) < 4
+        self._v_boundary = (key, b)
+        return b
 
     def clump_traits(self) -> dict[str, np.ndarray]:
         t = super().clump_traits()

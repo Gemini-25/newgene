@@ -223,7 +223,9 @@ class SimWorker:
         elif name == "restart":
             self._restart(a)
         elif name == "preset":  # 프리셋 적용 = 그 프리셋으로 재시작 (내 프리셋은 name="" + overrides)
-            self._restart({"preset": a.get("name", ""), "overrides": a.get("overrides"), "seed": a.get("seed")})
+            name = a.get("name", "")
+            self._restart({"preset": name or None, "overrides": a.get("overrides"), "seed": a.get("seed"),
+                           "from_defaults": not name})
         elif name == "load":
             self._switch_experiment(a)
         elif name == "scan_registry":
@@ -298,7 +300,10 @@ class SimWorker:
 
                 pm = param_map(self.cls.params)
                 ov = {k: v for k, v in ov.items() if k in pm}
-            r.restart(overrides=ov, seed=a.get("seed"), preset=a.get("preset"))
+            if a.get("from_defaults"):
+                r.restart(overrides=ov, seed=a.get("seed"), from_defaults=True)
+            else:
+                r.restart(overrides=ov, seed=a.get("seed"), preset=a.get("preset"))
         except Exception as exc:  # noqa: BLE001
             self._error(f"재시작하지 못했다: {exc}", traceback.format_exc())
             return

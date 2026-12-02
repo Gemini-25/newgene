@@ -33,19 +33,64 @@ class Branch:
     parent: int | None
     fork_step: int
     actions: list[tuple[int, str, dict]] = field(default_factory=list)
-    snapshots: dict[int, bytes] = field(default_factory=dict)
+    snapshots: dict[int, Any] = field(default_factory=dict)        # 스텝 → 압축된 상태
     series: dict[str, tuple[list, list, list]] = field(default_factory=dict)  # key → (steps, gens, values)
     events: list[Event] = field(default_factory=list)
     head: int = 0
     label: str = ""
 
 
-def _pack(state: Any) -> bytes:
-    return zlib.compress(pickle.dumps(state, protocol=pickle.HIGHEST_PROTOCOL), 1)
+# 이보다 큰 저장 상태는 백그라운드 스레드에서 압축한다 (zlib 은 GIL 을 놓으므로 시뮬레이션·화면이 멈추지 않는다)
+ASYNC_COMPRESS_BYTES = 256 * 1024
+_POOL = None
 
 
-def _unpack(blob: bytes) -> Any:
+def _pool():
+    global _POOL
+    if _POOL is None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        _POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="leaps-snapshot")
+    return _POOL
+
+
+class _Blob:
+    """압축 중인 저장 상태. 압축이 끝나면 원본 바이트를 버린다."""
+
+    __slots__ = ("raw", "fut")
+
+    def __init__(self, raw: bytes):
+        self.raw = raw
+        self.fut = _pool().submit(zlib.compress, raw, 1)
+
+    def size(self) -> int:
+        if self.fut.done():
+            self.raw = None
+            return len(self.fut.result())
+        return len(self.raw)
+
+    def load(self) -> Any:
+        if self.raw is not None and not self.fut.done():
+            return pickle.loads(self.raw)
+        self.raw = None
+        return pickle.loads(zlib.decompress(self.fut.result()))
+
+
+def _pack(state: Any):
+    raw = pickle.dumps(state, protocol=pickle.HIGHEST_PROTOCOL)
+    if len(raw) >= ASYNC_COMPRESS_BYTES:
+        return _Blob(raw)
+    return zlib.compress(raw, 1)
+
+
+def _unpack(blob) -> Any:
+    if isinstance(blob, _Blob):
+        return blob.load()
     return pickle.loads(zlib.decompress(blob))
+
+
+def _size(blob) -> int:
+    return blob.size() if isinstance(blob, _Blob) else len(blob)
 
 
 class Runner:
@@ -104,11 +149,15 @@ class Runner:
         return self.exp.config
 
     def restart(self, overrides: dict[str, Any] | None = None, seed: int | None = None,
-                preset: str | None = None) -> None:
+                preset: str | None = None, from_defaults: bool = False) -> None:
         """새로 시작 (구조가 바뀌는 조정값은 이것으로 적용). 기존 기록은 버린다.
 
-        overrides 는 '현재 설정' 위에 덮어쓴다. preset 을 주면 그 프리셋에서 새로 시작한다.
+        - 기본: overrides 를 '현재 설정' 위에 덮어쓴다.
+        - preset 을 주면 그 프리셋 위에 덮어쓴다 (없는 이름·빈 문자열이면 기본값 위).
+        - from_defaults=True 면 기본값 위에 덮어쓴다 (사용자가 저장한 프리셋 적용).
         """
+        if from_defaults:
+            preset = ""
         if preset is not None:
             self.preset = preset if preset in self.cls.presets else None
             base = build_config(self.cls.params, self.cls.presets, self.preset, overrides)
@@ -239,7 +288,7 @@ class Runner:
         self._enforce_memory()
 
     def memory_used(self) -> int:
-        return sum(len(v) for b in self.branches.values() for v in b.snapshots.values())
+        return sum(_size(v) for b in self.branches.values() for v in b.snapshots.values())
 
     def _enforce_memory(self) -> None:
         """메모리 상한을 넘으면 오래된 저장 상태를 하나 건너 하나씩 솎는다(분기점·0·최신은 남긴다)."""
