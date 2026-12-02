@@ -194,7 +194,7 @@ class NCAEngine:
         B = weights.shape[0]
         if state is None:
             state = self.seed_state(B)
-        state = np.asarray(state, dtype=np.float32)
+        state = np.ascontiguousarray(state, dtype=np.float32)   # 음수 stride·비연속 입력 정규화 (torch 경로 안전)
         if state.shape[0] != B:
             raise ValueError(f"상태 배치 {state.shape[0]} != 가중치 배치 {B}")
         capture = tuple(int(t) for t in capture)
@@ -305,7 +305,7 @@ class NCAEngine:
         s = self.spec
         limit_numpy_blas_threads(cpu_threads(weights.shape[0] * s.height * s.width * s.hidden))
         prep = self._prep_np(*self.split_weights(weights))
-        x = np.ascontiguousarray(state.transpose(0, 2, 3, 1))     # [B, H, W, C] 복사본
+        x = state.transpose(0, 2, 3, 1).copy()                      # [B, H, W, C] 새 C-연속 복사본 (호출자 배열 보호)
 
         def nchw(a):
             return np.ascontiguousarray(a.transpose(0, 3, 1, 2))

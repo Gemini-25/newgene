@@ -47,7 +47,12 @@
     수명(obs_life·T)이 다하면 그때의 최고 개체 유전자로 세포 하나부터 다시 자란다(최신 최고 개체를 계속 보여줌).
     지우개(erase)를 쓰면 '지금 화면에 보이는 배아'(관찰 배아 또는 기록 프레임)를 가져와 칸을 지우고,
     그 상태에서 같은 규칙으로 이어 자라게 한다(편집 모드: 시간 슬라이더와 상관없이 이것을 보여줌,
-    max(T, R) 스텝 뒤 보통 순환으로 돌아감). 잘리기 전 일치도의 ev_regen_ratio 배 이상으로 회복하면 '재생 성공'.
+    max(T, R) 스텝 뒤 보통 순환으로 돌아감). 잘려서 잃은 일치도 중 ev_regen_ratio 이상을 되찾으면 '재생 성공'
+    (잃은 일치도가 잘리기 전의 ev_regen_loss 배보다 작으면 판정하지 않는다 — 조금 긁은 것은 재생이 아니다).
+
+빈 목표
+    '그린 모양' 목표인데 그림판이 비어 있으면 세대를 진행하지 않고 사건도 판정하지 않는다
+    (빈 목표에서는 세포가 없는 배아가 일치도 100% 가 되기 때문).
     '진화 진행'을 끄면 스텝마다 관찰 배아만 자라므로 재생을 빠르게 지켜볼 수 있다(세대는 늘지 않음).
 
 연산 장치
@@ -255,9 +260,11 @@ class Embryo(Experiment):
         Param("ev_match1", "사건: 일치도 기준 ①", 0.5, 0.0, 1.0, 0.01, group="사건"),
         Param("ev_match2", "사건: 일치도 기준 ②", 0.9, 0.0, 1.0, 0.01, group="사건"),
         Param("ev_regen_ratio", "사건: 재생 성공 회복률", 0.8, 0.0, 1.0, 0.01, group="사건",
-              help="잘린 뒤 일치도 / 잘리기 전 일치도"),
+              help="최고 개체: 잘린 뒤 회복한 일치도 / 자르지 않은 쌍둥이 일치도. 지우개: 잃은 일치도 중 되찾은 비율"),
         Param("ev_regen_min", "사건: 재생 판정 최소 일치도", 0.5, 0.0, 1.0, 0.01, group="사건",
               help="잘리기 전 일치도가 이보다 낮으면 재생으로 치지 않는다"),
+        Param("ev_regen_loss", "사건: 지우개 재생 판정 최소 손실", 0.05, 0.0, 1.0, 0.01, group="사건",
+              help="지우개로 잃은 일치도가 잘리기 전 일치도의 이 비율보다 작으면 재생으로 판정하지 않는다"),
         # 장치
         Param("compute", "연산 장치", "auto", choices=("auto", "torch", "numpy"),
               choice_labels=("자동 (GPU > CPU)", "PyTorch (GPU 있으면 GPU)", "NumPy (CPU)"), live=False,
@@ -340,6 +347,7 @@ class Embryo(Experiment):
         self.obs_edited = False
         self.obs_cut_age = 0
         self.obs_pre_match = 0.0
+        self.obs_post_match = 0.0
         self.obs_regen_ok = False
 
     @property
@@ -369,6 +377,10 @@ class Embryo(Experiment):
             self._rebuild_target()
 
     # ------------------------------------------------------------------ 적합도
+    def target_ok(self) -> bool:
+        """목표가 비어 있지 않은가 (빈 '그린 모양' 목표에서는 진화·사건 판정을 멈춘다)."""
+        return bool(self.t_mask.any())
+
     def _match(self, states) -> np.ndarray:
         return pixel_match(states, self.t_mask, self.t_rgb, self.config["color_tol"])
 
@@ -410,7 +422,7 @@ class Embryo(Experiment):
     # ------------------------------------------------------------------ 진행
     def advance(self) -> None:
         self.gen_done = False
-        if self.config["evolve"]:
+        if self.config["evolve"] and self.target_ok():
             self._generation()
             self.gen_done = True
         self._advance_obs()
@@ -428,9 +440,13 @@ class Embryo(Experiment):
         ev = self._evaluate(batch)
         fit = ev["fitness"]
         old_mean = es.mean.copy()
-        es.tell(Xraw, fit[:lam])
+        # 정보가 없는 세대(탐색 폭 0 이거나 적합도가 모두 같음)에는 ES 를 갱신하지 않는다
+        # (동점 순서만으로 평균이 무작위로 걷는 것을 막는다)
+        if float(c["mutation"]) > 0 and np.ptp(fit[:lam]) > 0:
+            es.tell(Xraw, fit[:lam])
+            if isinstance(es, SepCMAES):
+                es.mean = old_mean + float(c["cma_lr"]) * (es.mean - old_mean)
         if isinstance(es, SepCMAES):
-            es.mean = old_mean + float(c["cma_lr"]) * (es.mean - old_mean)
             es._z = None          # 다음 ask 가 다시 뽑는다 (상태를 가볍게)
         else:
             es._eps = None
@@ -489,8 +505,10 @@ class Embryo(Experiment):
         self.obs_state = out["final"][0]
         self.obs_age += k
         if self.obs_edited:
-            if self.obs_pre_match >= c["ev_regen_min"] and \
-                    self._match(self.obs_state) >= c["ev_regen_ratio"] * self.obs_pre_match:
+            pre, post = self.obs_pre_match, self.obs_post_match
+            lost = pre - post
+            if (self.target_ok() and pre >= c["ev_regen_min"] and lost > 0 and lost >= c["ev_regen_loss"] * pre
+                    and float(self._match(self.obs_state)) - post >= c["ev_regen_ratio"] * lost):
                 self.obs_regen_ok = True
             R = max(1, int(round(c["regen_time"] * T)))
             if self.obs_age >= self.obs_cut_age + max(T, R):
@@ -575,7 +593,7 @@ class Embryo(Experiment):
         c = self.config
         out = []
         ch = self.champ
-        if ch is not None and self.gen_done:
+        if ch is not None and self.gen_done and self.target_ok():
             e = self.latch.once("match_half", ch["match"] >= c["ev_match1"],
                                 f"목표 일치도 {c['ev_match1']:.0%} 돌파 (최고 개체 {ch['match']:.0%})")
             if e:
@@ -678,6 +696,7 @@ class Embryo(Experiment):
                 self.obs_w = self.champ_w.copy()
             st = st.copy()
             st[:, disk] = 0.0
+            self.obs_post_match = float(self._match(st))
             self.obs_state = st
             self.obs_age = int(age)
             self.obs_cut_age = int(age)
