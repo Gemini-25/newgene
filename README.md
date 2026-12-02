@@ -53,7 +53,7 @@ leaps list                 :: 실험과 프리셋 목록
 ```bat
 leaps run e1 --preset quick --seeds 10 --jobs 4     :: 결과: results/e1-quick/ (시드별 CSV, summary.yaml, summary.png)
 leaps run e2 --preset predation --steps 5000 --set predator_k=6
-leaps run --config results/e1-quick/seed3/config.yaml   :: 시드 + 설정 파일(+개입 기록)로 완전히 재현
+leaps run --config results/e1-quick/seed3/config.yaml   :: 시드 + 설정 파일(+개입 기록, 실행 길이)로 완전히 재현
 leaps smoke                                          :: 모든 실험 헤드리스 1000스텝(세대형 20세대) 스모크 테스트
 leaps check e1                                       :: 현상 목표 검증 (조정 단계용)
 ```
@@ -63,11 +63,11 @@ leaps check e1                                       :: 현상 목표 검증 (�
 | 실험 | 프리셋 | 직접 개입 도구 |
 |---|---|---|
 | `e1hn` | default, quick, test | 지우개(무작위 유전자로), 모두 1 심기 |
-| `e1` | default, quick, **compare**(P=1/10/100/∞ 2×2 비교), test | 먹이 붓, 지우개, 먹이 뒤바꾸기 |
+| `e1` | default, quick, **compare**(P=1/10/100/∞ 2×2 비교), p1·p10·p100·pinf(P 고르기), test | 먹이 붓, 지우개, 먹이 뒤바꾸기 |
 | `e2` | default(포식), quick, control(대조군), predation, settling, public_goods, all, test | 먹이 붓, 포식자 투입, 지우개, 장벽 |
 | `e3` | default(32×32), **spec40**(명세 그대로 40×40), quick(16×16), small, flag, circle, ring, cross, draw, regen, test | 지우개(몸 자르기 → 재생), 목표 그리기/지우기 |
 | `e4` | default, quick, isolated(섬 고립), mixing(섬 섞임), selfish(이해관계 0), test | 포식자(하늘·땅) 투입, 먹이, 장벽, 지우개, 덤불·나무 심기 |
-| `fa` | default(발생 규칙+포식), attach(단순 부착 대조), control, quick, test | 실험 2 와 같음 |
+| `fa` | default(발생 규칙+포식, K=12), attach(단순 부착 대조), control, quick, test | 실험 2 와 같음 |
 | `fb` | default, fast/slow/stable(새 포식자 출현 주기), quick, test | 실험 4 + 새 포식자 투입, 새 종 출현 |
 
 모든 실험에 돌연변이율 슬라이더(`mutation`)가 있고, 모든 조정값은 `--set 이름=값` 으로도 바꿀 수 있습니다.
@@ -75,10 +75,12 @@ leaps check e1                                       :: 현상 목표 검증 (�
 ### 합체 모드
 - **합체 A (`fa`)**: 유전자 = 실험 2 세포 구간 + 발생 규칙(NCA) 가중치. 새 개체마다 NCA 로 몸 설계도를 그리고, 딸세포는
   설계도 칸에만 붙습니다(다 차면 떨어져 나가 번식). 설계도의 세포 종류가 생식/체세포가 되고, 방어는 바깥 체세포 비율로
-  계산해서 '방어 세포를 바깥에 두는 몸'이 유리합니다. `attach` 프리셋(단순 부착)과 같은 조건에서 비교합니다.
+  계산해서 '방어 세포를 바깥에 두는 몸'이 유리합니다. 포식 한계 K 는 12 로 둡니다(K≤4 면 먹히는 덩어리에 안쪽 세포가
+  없어 바깥 방어를 가려낼 수 없음). `attach` 프리셋(단순 부착)과 같은 조건에서 비교합니다.
 - **합체 B (`fb`)**: 유전자 = 실험 4 뇌 + 실험 1 식 가소성 마스크·학습률. 신호의 뜻 일부는 타고나고 일부는 보상
-  (포식자를 피함 +, 다침 −)으로 생애 동안 배웁니다. '새 포식자' 칸에 주기마다 새 종이 나타나는데 숨을 곳이 매번 바뀌어
-  타고난 반응으로는 맞출 수 없습니다 — 출현 주기를 바꿔 타고난 경보음과 배운 어휘 중 무엇이 이기는지 봅니다.
+  (포식자를 피함·근처에서 맞는 피난처에 숨음 +, 다침·드러남 −)으로 생애 동안 배웁니다. '새 포식자' 칸에 주기마다 새 종이
+  나타나는데 숨을 곳이 매번 바뀌고, 피난처 입력은 종과 무관한 고정 채널(덤불·나무)이라 타고난 반응으로는 맞출 수 없습니다 —
+  출현 주기를 바꿔 타고난 경보음과 배운 어휘 중 무엇이 이기는지 봅니다.
 
 ## 현재 상태 (하루 빌드 완료, 현상 조정 전)
 
